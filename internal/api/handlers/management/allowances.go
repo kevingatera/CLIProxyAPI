@@ -17,6 +17,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
+	log "github.com/sirupsen/logrus"
 )
 
 // CollectAllowances grants only read access to normalized, opaque account balances.
@@ -158,10 +159,24 @@ func (h *Handler) collectAllowanceSnapshot(ctx context.Context) *capacity.Snapsh
 
 	results := make([]allowanceResult, len(snapshot.Accounts))
 	var wg sync.WaitGroup
-	slots := make(chan struct{}, allowanceConcurrency)
+	// Each provider has its own lane, so many slow accounts of one provider cannot starve
+	// another. Plugin calls stay serial on the collection context, as before: a plugin call can
+	// outlive its context, so a per-call timeout would let stuck calls pile up in the plugin.
+	lanes := map[string]chan struct{}{}
+	var pluginJobs []allowanceJob
 	for _, job := range jobs {
+		if job.kind == "plugin" {
+			pluginJobs = append(pluginJobs, job)
+			continue
+		}
+		lane := snapshot.Accounts[job.index].Provider
+		slots := lanes[lane]
+		if slots == nil {
+			slots = make(chan struct{}, allowanceConcurrency)
+			lanes[lane] = slots
+		}
 		wg.Add(1)
-		go func(job allowanceJob) {
+		go func(job allowanceJob, slots chan struct{}) {
 			defer wg.Done()
 			select {
 			case slots <- struct{}{}:
@@ -174,7 +189,24 @@ func (h *Handler) collectAllowanceSnapshot(ctx context.Context) *capacity.Snapsh
 			probeCtx, cancel := context.WithTimeout(ctx, allowanceProbeTimeout)
 			defer cancel()
 			results[job.index] = h.probeAllowance(probeCtx, host, job)
-		}(job)
+		}(job, slots)
+	}
+	if len(pluginJobs) > 0 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			skipped := 0
+			for _, job := range pluginJobs {
+				if ctx.Err() != nil {
+					skipped++
+					continue
+				}
+				results[job.index] = h.probeAllowance(ctx, host, job)
+			}
+			if skipped > 0 {
+				log.Warnf("allowances: collection budget ended before %d plugin credential(s) were checked", skipped)
+			}
+		}()
 	}
 	wg.Wait()
 
@@ -300,10 +332,10 @@ const codexAllowanceSource = "cliproxy-codex"
 var (
 	// allowanceCollectBudget keeps a collection inside model-capacity's 30 s request timeout.
 	allowanceCollectBudget = 25 * time.Second
-	// Each account probe has its own timeout; an account still queued or running when the
-	// collection budget ends reports unavailable.
+	// Each native and Codex probe has its own timeout and each provider its own slots; an
+	// account still queued or running when the collection budget ends reports unavailable.
 	allowanceProbeTimeout = 10 * time.Second
-	allowanceConcurrency  = 8
+	allowanceConcurrency  = 4
 )
 
 var codexPlanPattern = regexp.MustCompile(`^[a-z0-9_-]{1,32}$`)

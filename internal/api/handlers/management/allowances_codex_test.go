@@ -318,6 +318,8 @@ func TestCollectAllowancesSharesOneCollection(t *testing.T) {
 	started := make(chan struct{}, 1)
 	joined := make(chan struct{}, 1)
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
 	allowanceFlightJoined = func() { joined <- struct{}{} }
 	codexAllowanceProbe = func(ctx context.Context, _ *coreauth.Auth, _ string) (coreauth.CodexUsageReport, error) {
 		calls.Add(1)
@@ -325,7 +327,11 @@ func TestCollectAllowancesSharesOneCollection(t *testing.T) {
 			t.Error("collection lost the starting request's context values")
 		}
 		started <- struct{}{}
-		<-release
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return coreauth.CodexUsageReport{}, ctx.Err()
+		}
 		return coreauth.CodexUsageReport{PlanType: "team", Windows: []coreauth.CodexUsageWindow{{UsedPercent: 10, WindowSeconds: 18000, ResetAt: time.Now().Add(time.Hour)}}}, nil
 	}
 	manager := coreauth.NewManager(nil, nil, nil)
@@ -342,10 +348,19 @@ func TestCollectAllowancesSharesOneCollection(t *testing.T) {
 	}
 	impatient, cancel := context.WithCancel(context.WithValue(context.Background(), ctxKey{}, "host-transport"))
 	first := make(chan int, 1)
-	go func() { first <- collectRequest(h, impatient).Code }()
-	wait(started, "the probe to start")
 	second := make(chan *httptest.ResponseRecorder, 1)
-	go func() { second <- collectRequest(h, context.Background()) }()
+	var callers sync.WaitGroup
+	// Registered after the hook restore above, so it runs first: unblock the probe and let both
+	// callers finish before the global hooks are restored, even when the test fails early.
+	t.Cleanup(func() {
+		cancel()
+		unblock()
+		callers.Wait()
+	})
+	callers.Add(2)
+	go func() { defer callers.Done(); first <- collectRequest(h, impatient).Code }()
+	wait(started, "the probe to start")
+	go func() { defer callers.Done(); second <- collectRequest(h, context.Background()) }()
 	wait(joined, "the second caller to join the flight")
 	cancel()
 	select {
@@ -356,7 +371,7 @@ func TestCollectAllowancesSharesOneCollection(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("impatient caller kept waiting")
 	}
-	close(release)
+	unblock()
 	var w *httptest.ResponseRecorder
 	select {
 	case w = <-second:
