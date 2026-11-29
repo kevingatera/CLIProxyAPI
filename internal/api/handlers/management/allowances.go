@@ -14,6 +14,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/kevingatera/model-capacity/capacity"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
@@ -66,7 +67,10 @@ func (h *Handler) allowanceSnapshotFor(ctx context.Context) (*capacity.Snapshot,
 	if flight == nil {
 		flight = &allowanceFlight{done: make(chan struct{})}
 		h.allowanceFlight = flight
-		go h.runAllowanceFlight(flight)
+		// Keep request values (such as a host-supplied round tripper) but not its cancellation.
+		go h.runAllowanceFlight(context.WithoutCancel(ctx), flight)
+	} else {
+		allowanceFlightJoined()
 	}
 	h.allowanceMu.Unlock()
 	select {
@@ -77,9 +81,12 @@ func (h *Handler) allowanceSnapshotFor(ctx context.Context) (*capacity.Snapshot,
 	}
 }
 
-func (h *Handler) runAllowanceFlight(flight *allowanceFlight) {
+// allowanceFlightJoined runs when a caller joins a collection already in flight; tests replace it.
+var allowanceFlightJoined = func() {}
+
+func (h *Handler) runAllowanceFlight(parent context.Context, flight *allowanceFlight) {
 	// model-capacity waits 30 s; the whole collection must finish before that.
-	ctx, cancel := context.WithTimeout(context.Background(), allowanceCollectBudget)
+	ctx, cancel := context.WithTimeout(parent, allowanceCollectBudget)
 	defer cancel()
 	snapshot := h.collectAllowanceSnapshot(ctx)
 	h.allowanceMu.Lock()
@@ -90,17 +97,31 @@ func (h *Handler) runAllowanceFlight(flight *allowanceFlight) {
 	close(flight.done)
 }
 
-// collectAllowanceSnapshot asks every enabled credential's provider for its allowance.
+// allowanceJob is one account to probe; its result fills snapshot.Accounts[index].
+type allowanceJob struct {
+	index int
+	auth  *coreauth.Auth
+	kind  string // "codex", "native" or "plugin"
+}
+
+type allowanceResult struct {
+	report  capacity.Report
+	plan    string
+	handled bool
+	err     error
+}
+
+// collectAllowanceSnapshot asks every enabled credential's provider for its allowance. Accounts
+// are probed in parallel, each with its own timeout, so one slow provider cannot starve the rest.
 func (h *Handler) collectAllowanceSnapshot(ctx context.Context) *capacity.Snapshot {
 	now := time.Now().UTC()
-	auths := h.authManager.List()
-	// Codex probes run alongside the provider loop below, within a shorter budget.
-	codexDone := make(chan map[string]codexAllowanceResult, 1)
-	go func() { codexDone <- h.probeCodexAllowances(ctx, auths) }()
-	var codexPending []int
 	snapshot := capacity.Snapshot{Version: capacity.Version, GeneratedAt: now, ExpiresAt: now.Add(10 * time.Minute), Accounts: []capacity.Account{}}
+	h.mu.Lock()
+	host := h.pluginHost
+	h.mu.Unlock()
 	groups := map[string]int{}
-	for _, a := range auths {
+	var jobs []allowanceJob
+	for _, a := range h.authManager.List() {
 		if a == nil || a.Disabled {
 			continue
 		}
@@ -115,65 +136,101 @@ func (h *Handler) collectAllowanceSnapshot(ctx context.Context) *capacity.Snapsh
 			continue
 		}
 		account := capacity.Account{ID: a.Index, CredentialIndexes: []string{a.Index}, Provider: a.Provider, Status: "unavailable", ObservedAt: now, ExpiresAt: snapshot.ExpiresAt, Source: "cliproxy-native", AdapterVersion: "1"}
-		var report pluginapi.QuotaFetchResponse
-		var err error
-		codex := isCodexAllowanceAuth(a)
-		if codex {
-			// Filled in after the loop, once the parallel probes finish.
+		job := allowanceJob{index: len(snapshot.Accounts), auth: a}
+		switch {
+		case isCodexAllowanceAuth(a):
+			job.kind = "codex"
 			account.Provider = "codex"
 			account.Source = codexAllowanceSource
-			codexPending = append(codexPending, len(snapshot.Accounts))
-			groups[groupKey] = len(snapshot.Accounts)
-			snapshot.Accounts = append(snapshot.Accounts, account)
-			continue
-		} else if provider != "" {
-			report, _, err = h.fetchNativeQuota(ctx, a)
+		case provider != "":
+			job.kind = "native"
 			account.Provider = provider
-		} else {
-			h.mu.Lock()
-			host := h.pluginHost
-			h.mu.Unlock()
-			if host == nil {
-				continue
-			}
-			var handled bool
-			report, handled, err = host.FetchQuota(ctx, pluginapi.QuotaFetchRequest{AuthIndex: a.Index, AuthID: a.ID, Provider: a.Provider, Metadata: a.Metadata, Attributes: a.Attributes})
-			if !handled {
-				continue
-			}
+		case host != nil:
+			job.kind = "plugin"
 			account.Source = "cliproxy-plugin"
+		default:
+			continue
 		}
-		if err == nil {
-			data, marshalErr := json.Marshal(report)
-			if marshalErr == nil && json.Unmarshal(data, &account.Report) == nil {
-				for gi := range account.Report.Groups {
-					for bi := range account.Report.Groups[gi].Buckets {
-						bucket := &account.Report.Groups[gi].Buckets[bi]
-						if bucket.Scope == "" {
-							bucket.Scope = "account"
-						}
-					}
-				}
-				account.Status = "ok"
-			}
-		}
+		jobs = append(jobs, job)
 		groups[groupKey] = len(snapshot.Accounts)
-		snapshot.Accounts = append(snapshot.Accounts, validAllowanceAccount(account, snapshot, now))
+		snapshot.Accounts = append(snapshot.Accounts, account)
 	}
-	codexReports := <-codexDone
-	for _, i := range codexPending {
-		account := &snapshot.Accounts[i]
-		for _, a := range auths {
-			if a != nil && a.Index == account.ID {
-				if result, ok := codexReports[a.ID]; ok && result.err == nil {
-					account.Report, account.Plan, account.Status = result.report, result.plan, "ok"
-				}
-				break
+
+	results := make([]allowanceResult, len(snapshot.Accounts))
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, allowanceConcurrency)
+	for _, job := range jobs {
+		wg.Add(1)
+		go func(job allowanceJob) {
+			defer wg.Done()
+			select {
+			case slots <- struct{}{}:
+				defer func() { <-slots }()
+			case <-ctx.Done():
+				// The collection ran out of time before this account's turn.
+				results[job.index] = allowanceResult{err: ctx.Err()}
+				return
+			}
+			probeCtx, cancel := context.WithTimeout(ctx, allowanceProbeTimeout)
+			defer cancel()
+			results[job.index] = h.probeAllowance(probeCtx, host, job)
+		}(job)
+	}
+	wg.Wait()
+
+	kept := snapshot.Accounts[:0]
+	for i, account := range snapshot.Accounts {
+		result := results[i]
+		// A plugin that does not handle the credential reports nothing, as before.
+		if account.Source == "cliproxy-plugin" && !result.handled {
+			continue
+		}
+		if result.err == nil {
+			account.Report, account.Status = result.report, "ok"
+			if result.plan != "" {
+				account.Plan = result.plan
 			}
 		}
-		*account = validAllowanceAccount(*account, snapshot, now)
+		kept = append(kept, validAllowanceAccount(account, snapshot, now))
 	}
+	snapshot.Accounts = kept
 	return &snapshot
+}
+
+// probeAllowance runs one account's provider probe and normalizes the report.
+func (h *Handler) probeAllowance(ctx context.Context, host *pluginhost.Host, job allowanceJob) allowanceResult {
+	a := job.auth
+	if job.kind == "codex" {
+		report, plan, err := h.fetchCodexAllowance(ctx, a)
+		return allowanceResult{report: report, plan: plan, handled: true, err: err}
+	}
+	var report pluginapi.QuotaFetchResponse
+	var err error
+	handled := true
+	if job.kind == "native" {
+		report, _, err = h.fetchNativeQuota(ctx, a)
+	} else {
+		report, handled, err = host.FetchQuota(ctx, pluginapi.QuotaFetchRequest{AuthIndex: a.Index, AuthID: a.ID, Provider: a.Provider, Metadata: a.Metadata, Attributes: a.Attributes})
+	}
+	if err != nil {
+		return allowanceResult{handled: handled, err: err}
+	}
+	var normalized capacity.Report
+	data, err := json.Marshal(report)
+	if err == nil {
+		err = json.Unmarshal(data, &normalized)
+	}
+	if err != nil {
+		return allowanceResult{handled: handled, err: err}
+	}
+	for gi := range normalized.Groups {
+		for bi := range normalized.Groups[gi].Buckets {
+			if bucket := &normalized.Groups[gi].Buckets[bi]; bucket.Scope == "" {
+				bucket.Scope = "account"
+			}
+		}
+	}
+	return allowanceResult{report: normalized, handled: handled}
 }
 
 // validAllowanceAccount rejects malformed adapter data without discarding other providers' reports.
@@ -243,58 +300,17 @@ const codexAllowanceSource = "cliproxy-codex"
 var (
 	// allowanceCollectBudget keeps a collection inside model-capacity's 30 s request timeout.
 	allowanceCollectBudget = 25 * time.Second
-	// Codex probes share codexAllowanceBudget, each bounded by codexAllowanceTimeout; a probe
-	// still queued or running when the budget ends reports the account unavailable.
-	codexAllowanceBudget      = 20 * time.Second
-	codexAllowanceTimeout     = 8 * time.Second
-	codexAllowanceConcurrency = 4
+	// Each account probe has its own timeout; an account still queued or running when the
+	// collection budget ends reports unavailable.
+	allowanceProbeTimeout = 10 * time.Second
+	allowanceConcurrency  = 8
 )
 
 var codexPlanPattern = regexp.MustCompile(`^[a-z0-9_-]{1,32}$`)
 
-type codexAllowanceResult struct {
-	report capacity.Report
-	plan   string
-	err    error
-}
-
 // isCodexAllowanceAuth selects Codex OAuth credentials. Codex API keys keep the plugin path.
 func isCodexAllowanceAuth(a *coreauth.Auth) bool {
 	return a != nil && !a.Disabled && nativeQuotaProvider(a) == "" && coreauth.IsCodexQuotaAuth(a) && a.AuthKind() == coreauth.AuthKindOAuth
-}
-
-// probeCodexAllowances probes every enabled Codex credential in parallel, keyed by auth ID.
-func (h *Handler) probeCodexAllowances(ctx context.Context, auths []*coreauth.Auth) map[string]codexAllowanceResult {
-	ctx, cancel := context.WithTimeout(ctx, codexAllowanceBudget)
-	defer cancel()
-	results := map[string]codexAllowanceResult{}
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	slots := make(chan struct{}, codexAllowanceConcurrency)
-	for _, a := range auths {
-		if !isCodexAllowanceAuth(a) {
-			continue
-		}
-		wg.Add(1)
-		go func(a *coreauth.Auth) {
-			defer wg.Done()
-			select {
-			case slots <- struct{}{}:
-				defer func() { <-slots }()
-			case <-ctx.Done():
-				mu.Lock()
-				results[a.ID] = codexAllowanceResult{err: ctx.Err()}
-				mu.Unlock()
-				return
-			}
-			report, plan, err := h.fetchCodexAllowance(ctx, a)
-			mu.Lock()
-			results[a.ID] = codexAllowanceResult{report: report, plan: plan, err: err}
-			mu.Unlock()
-		}(a)
-	}
-	wg.Wait()
-	return results
 }
 
 // fetchCodexAllowance reports one bucket per Codex usage window, named by the window length,
@@ -304,9 +320,7 @@ func (h *Handler) fetchCodexAllowance(ctx context.Context, a *coreauth.Auth) (ca
 	h.mu.Lock()
 	hostProxyURL := h.cfg.ProxyURL
 	h.mu.Unlock()
-	probeCtx, cancel := context.WithTimeout(ctx, codexAllowanceTimeout)
-	defer cancel()
-	usage, err := codexAllowanceProbe(probeCtx, a, hostProxyURL)
+	usage, err := codexAllowanceProbe(ctx, a, hostProxyURL)
 	if err != nil {
 		return capacity.Report{}, "", err
 	}

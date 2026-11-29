@@ -238,32 +238,55 @@ func TestCollectAllowancesSkipsCodexAPIKey(t *testing.T) {
 	}
 }
 
-// Probes that outlive the Codex budget report unavailable instead of holding the collection.
-func TestCollectAllowancesCodexBudget(t *testing.T) {
-	originalProbe, originalBudget, originalTimeout := codexAllowanceProbe, codexAllowanceBudget, codexAllowanceTimeout
+// A slow account times out on its own; the others still report, and accounts that never
+// got a turn before the collection budget ended report unavailable.
+func TestCollectAllowancesSlowAccountDoesNotStarveOthers(t *testing.T) {
+	originalProbe, originalBudget, originalTimeout, originalSlots := codexAllowanceProbe, allowanceCollectBudget, allowanceProbeTimeout, allowanceConcurrency
 	t.Cleanup(func() {
-		codexAllowanceProbe, codexAllowanceBudget, codexAllowanceTimeout = originalProbe, originalBudget, originalTimeout
+		codexAllowanceProbe, allowanceCollectBudget, allowanceProbeTimeout, allowanceConcurrency = originalProbe, originalBudget, originalTimeout, originalSlots
 	})
-	codexAllowanceBudget, codexAllowanceTimeout = 200*time.Millisecond, time.Second
-	codexAllowanceProbe = func(ctx context.Context, _ *coreauth.Auth, _ string) (coreauth.CodexUsageReport, error) {
-		<-ctx.Done()
-		return coreauth.CodexUsageReport{}, ctx.Err()
+	allowanceCollectBudget, allowanceProbeTimeout, allowanceConcurrency = 2*time.Second, 100*time.Millisecond, 2
+	codexAllowanceProbe = func(ctx context.Context, a *coreauth.Auth, _ string) (coreauth.CodexUsageReport, error) {
+		if a.ID == "codex-slow" {
+			<-ctx.Done()
+			return coreauth.CodexUsageReport{}, ctx.Err()
+		}
+		return coreauth.CodexUsageReport{PlanType: "plus", Windows: []coreauth.CodexUsageWindow{{UsedPercent: 50, WindowSeconds: 604800, ResetAt: time.Now().Add(time.Hour)}}}, nil
 	}
 	manager := coreauth.NewManager(nil, nil, nil)
-	for _, id := range []string{"codex-1", "codex-2", "codex-3", "codex-4", "codex-5", "codex-6"} {
+	for _, id := range []string{"codex-slow", "codex-a", "codex-b", "codex-c"} {
 		registerCodexAuth(t, manager, id, false)
 	}
 	start := time.Now()
 	snapshot := collectAllowancesForTest(t, manager)
-	if elapsed := time.Since(start); elapsed > 2*time.Second {
+	if elapsed := time.Since(start); elapsed > time.Second {
 		t.Fatalf("collection took %v", elapsed)
 	}
-	if len(snapshot.Accounts) != 6 {
-		t.Fatalf("accounts: %+v", snapshot.Accounts)
-	}
+	ok := 0
 	for _, account := range snapshot.Accounts {
+		if account.Status == "ok" {
+			ok++
+		}
+	}
+	if len(snapshot.Accounts) != 4 || ok != 3 {
+		t.Fatalf("want 3 of 4 accounts ok: %+v", snapshot.Accounts)
+	}
+
+	// Budget exhausted: every probe blocks, so queued accounts never get a turn.
+	allowanceCollectBudget, allowanceProbeTimeout, allowanceConcurrency = 150*time.Millisecond, time.Second, 1
+	codexAllowanceProbe = func(ctx context.Context, _ *coreauth.Auth, _ string) (coreauth.CodexUsageReport, error) {
+		<-ctx.Done()
+		return coreauth.CodexUsageReport{}, ctx.Err()
+	}
+	h := newCollectorHandler(manager)
+	w := collectRequest(h, context.Background())
+	var got capacity.Snapshot
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || len(got.Accounts) != 4 {
+		t.Fatalf("budget collection: %d %v %+v", w.Code, err, got.Accounts)
+	}
+	for _, account := range got.Accounts {
 		if account.Status != "unavailable" {
-			t.Fatalf("slow probe advertised allowance: %+v", account)
+			t.Fatalf("account advertised allowance without a probe: %+v", account)
 		}
 	}
 }
@@ -288,13 +311,19 @@ func newCollectorHandler(manager *coreauth.Manager) *Handler {
 // Callers that miss the cache together share one collection, and a caller that gives up
 // gets 503 while the collection still finishes and is cached for the next caller.
 func TestCollectAllowancesSharesOneCollection(t *testing.T) {
-	original := codexAllowanceProbe
-	t.Cleanup(func() { codexAllowanceProbe = original })
+	original, originalJoined := codexAllowanceProbe, allowanceFlightJoined
+	t.Cleanup(func() { codexAllowanceProbe, allowanceFlightJoined = original, originalJoined })
+	type ctxKey struct{}
 	var calls atomic.Int32
 	started := make(chan struct{}, 1)
+	joined := make(chan struct{}, 1)
 	release := make(chan struct{})
+	allowanceFlightJoined = func() { joined <- struct{}{} }
 	codexAllowanceProbe = func(ctx context.Context, _ *coreauth.Auth, _ string) (coreauth.CodexUsageReport, error) {
 		calls.Add(1)
+		if ctx.Value(ctxKey{}) != "host-transport" {
+			t.Error("collection lost the starting request's context values")
+		}
 		started <- struct{}{}
 		<-release
 		return coreauth.CodexUsageReport{PlanType: "team", Windows: []coreauth.CodexUsageWindow{{UsedPercent: 10, WindowSeconds: 18000, ResetAt: time.Now().Add(time.Hour)}}}, nil
@@ -303,18 +332,37 @@ func TestCollectAllowancesSharesOneCollection(t *testing.T) {
 	registerCodexAuth(t, manager, "codex-team", false)
 	h := newCollectorHandler(manager)
 
-	impatient, cancel := context.WithCancel(context.Background())
+	wait := func(ch <-chan struct{}, what string) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for %s", what)
+		}
+	}
+	impatient, cancel := context.WithCancel(context.WithValue(context.Background(), ctxKey{}, "host-transport"))
 	first := make(chan int, 1)
 	go func() { first <- collectRequest(h, impatient).Code }()
-	<-started
+	wait(started, "the probe to start")
 	second := make(chan *httptest.ResponseRecorder, 1)
 	go func() { second <- collectRequest(h, context.Background()) }()
+	wait(joined, "the second caller to join the flight")
 	cancel()
-	if code := <-first; code != http.StatusServiceUnavailable {
-		t.Fatalf("impatient caller got %d", code)
+	select {
+	case code := <-first:
+		if code != http.StatusServiceUnavailable {
+			t.Fatalf("impatient caller got %d", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("impatient caller kept waiting")
 	}
 	close(release)
-	w := <-second
+	var w *httptest.ResponseRecorder
+	select {
+	case w = <-second:
+	case <-time.After(5 * time.Second):
+		t.Fatal("waiting caller never got the shared result")
+	}
 	var got capacity.Snapshot
 	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != http.StatusOK {
 		t.Fatalf("waiting caller: %d %v", w.Code, err)
