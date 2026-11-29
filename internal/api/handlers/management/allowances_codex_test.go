@@ -356,10 +356,18 @@ func TestCollectAllowancesSharesOneCollection(t *testing.T) {
 		cancel()
 		unblock()
 		callers.Wait()
+		// Let a collection still in flight finish before the probe stub is restored.
+		h.allowanceMu.Lock()
+		flight := h.allowanceFlight
+		h.allowanceMu.Unlock()
+		if flight != nil {
+			<-flight.done
+		}
 	})
-	callers.Add(2)
+	callers.Add(1)
 	go func() { defer callers.Done(); first <- collectRequest(h, impatient).Code }()
 	wait(started, "the probe to start")
+	callers.Add(1)
 	go func() { defer callers.Done(); second <- collectRequest(h, context.Background()) }()
 	wait(joined, "the second caller to join the flight")
 	cancel()
