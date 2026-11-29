@@ -90,3 +90,18 @@ func TestParseCodexUsageReportBlockAndPlan(t *testing.T) {
 		t.Fatalf("non-string plan echoed: %+v %v", report, err)
 	}
 }
+
+func TestParseCodexUsageReportRejectsLooseNumbers(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	for _, body := range []string{
+		`{"rate_limit":{"primary_window":{"used_percent":1e,"limit_window_seconds":18000,"reset_at":1800086400}}}`,
+		`{"rate_limit":{"primary_window":{"used_percent":10,"limit_window_seconds":0.5,"reset_at":1800086400}}}`,
+		`{"rate_limit":{"primary_window":{"used_percent":10,"limit_window_seconds":1e30,"reset_at":1800086400}}}`,
+		`{"rate_limit":{"primary_window":{"used_percent":10,"limit_window_seconds":18000,"reset_at":1e300}}}`,
+		`{"rate_limit":{"primary_window":{"used_percent":10,"limit_window_seconds":18000,"reset_after_seconds":-5}}}`,
+	} {
+		if _, err := ParseCodexUsageReport([]byte(body), now); err == nil {
+			t.Fatalf("want an error for %s", body)
+		}
+	}
+}

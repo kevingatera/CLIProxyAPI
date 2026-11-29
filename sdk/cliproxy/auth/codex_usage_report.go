@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"net/http"
@@ -55,6 +56,10 @@ func FetchCodexUsageReport(ctx context.Context, client *http.Client, a *Auth) (C
 // or reset fails the whole report, so a malformed window never reads as spare quota.
 // Relative resets are resolved against now.
 func ParseCodexUsageReport(body []byte, now time.Time) (CodexUsageReport, error) {
+	// The extractor is permissive (a bare "1e" reads as 0), so reject invalid JSON first.
+	if !json.Valid(body) {
+		return CodexUsageReport{}, fmt.Errorf("codex usage: invalid JSON")
+	}
 	root := gjson.ParseBytes(body)
 	if !root.IsObject() {
 		return CodexUsageReport{}, fmt.Errorf("codex usage: payload is not an object")
@@ -76,14 +81,14 @@ func ParseCodexUsageReport(body []byte, now time.Time) (CodexUsageReport, error)
 			return CodexUsageReport{}, fmt.Errorf("codex usage: window is not an object")
 		}
 		used, okUsed := codexUsageNumber(firstResult(w, "used_percent", "usedPercent"))
-		length, okLength := codexUsageNumber(firstResult(w, "limit_window_seconds", "limitWindowSeconds"))
-		if !okUsed || !okLength || length <= 0 {
+		length, okLength := codexUsageSeconds(firstResult(w, "limit_window_seconds", "limitWindowSeconds"), codexMaxWindowSeconds)
+		if !okUsed || !okLength {
 			return CodexUsageReport{}, fmt.Errorf("codex usage: window lacks usage or length")
 		}
-		window := CodexUsageWindow{UsedPercent: used, WindowSeconds: int64(length)}
-		if at, ok := codexUsageNumber(firstResult(w, "reset_at", "resetAt")); ok && at > 0 {
-			window.ResetAt = time.Unix(int64(at), 0).UTC()
-		} else if after, ok := codexUsageNumber(firstResult(w, "reset_after_seconds", "resetAfterSeconds")); ok && after > 0 {
+		window := CodexUsageWindow{UsedPercent: used, WindowSeconds: length}
+		if at, ok := codexUsageSeconds(firstResult(w, "reset_at", "resetAt"), codexMaxUnixSeconds); ok {
+			window.ResetAt = time.Unix(at, 0).UTC()
+		} else if after, ok := codexUsageSeconds(firstResult(w, "reset_after_seconds", "resetAfterSeconds"), codexMaxWindowSeconds); ok {
 			window.ResetAt = now.Add(time.Duration(after) * time.Second).UTC()
 		} else {
 			return CodexUsageReport{}, fmt.Errorf("codex usage: window lacks a reset")
@@ -109,6 +114,20 @@ func codexUsageBool(v gjson.Result, fallback bool) bool {
 		}
 	}
 	return fallback
+}
+
+const (
+	codexMaxWindowSeconds = 366 * 24 * 3600 // no usage window is longer than a year
+	codexMaxUnixSeconds   = 1 << 40         // far past any real reset, well inside int64 and time.Duration
+)
+
+// codexUsageSeconds accepts a whole number of seconds in 1..limit.
+func codexUsageSeconds(v gjson.Result, limit int64) (int64, bool) {
+	f, ok := codexUsageNumber(v)
+	if !ok || f != math.Trunc(f) || f < 1 || f > float64(limit) {
+		return 0, false
+	}
+	return int64(f), true
 }
 
 // codexUsageNumber accepts a finite JSON number or numeric string and nothing else.

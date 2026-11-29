@@ -48,9 +48,14 @@ func (h *Handler) CollectAllowances(c *gin.Context) {
 		c.JSON(http.StatusOK, cached)
 		return
 	}
-	ctx := c.Request.Context()
+	// model-capacity waits 30 s; the whole collection must answer before that.
+	ctx, cancel := context.WithTimeout(c.Request.Context(), allowanceCollectBudget)
+	defer cancel()
 	auths := h.authManager.List()
-	codexReports := h.probeCodexAllowances(ctx, auths)
+	// Codex probes run alongside the provider loop below, within a shorter budget.
+	codexDone := make(chan map[string]codexAllowanceResult, 1)
+	go func() { codexDone <- h.probeCodexAllowances(ctx, auths) }()
+	var codexPending []int
 	snapshot := capacity.Snapshot{Version: capacity.Version, GeneratedAt: now, ExpiresAt: now.Add(10 * time.Minute), Accounts: []capacity.Account{}}
 	groups := map[string]int{}
 	for _, a := range auths {
@@ -72,15 +77,13 @@ func (h *Handler) CollectAllowances(c *gin.Context) {
 		var err error
 		codex := isCodexAllowanceAuth(a)
 		if codex {
+			// Filled in after the loop, once the parallel probes finish.
 			account.Provider = "codex"
 			account.Source = codexAllowanceSource
-			result := codexReports[a.ID]
-			err = result.err
-			if err == nil {
-				account.Report = result.report
-				account.Plan = result.plan
-				account.Status = "ok"
-			}
+			codexPending = append(codexPending, len(snapshot.Accounts))
+			groups[groupKey] = len(snapshot.Accounts)
+			snapshot.Accounts = append(snapshot.Accounts, account)
+			continue
 		} else if provider != "" {
 			report, _, err = h.fetchNativeQuota(ctx, a)
 			account.Provider = provider
@@ -98,7 +101,7 @@ func (h *Handler) CollectAllowances(c *gin.Context) {
 			}
 			account.Source = "cliproxy-plugin"
 		}
-		if err == nil && !codex {
+		if err == nil {
 			data, marshalErr := json.Marshal(report)
 			if marshalErr == nil && json.Unmarshal(data, &account.Report) == nil {
 				for gi := range account.Report.Groups {
@@ -112,24 +115,47 @@ func (h *Handler) CollectAllowances(c *gin.Context) {
 				account.Status = "ok"
 			}
 		}
-		// Reject malformed adapter data without discarding other providers' reports.
-		probe := capacity.Snapshot{Version: capacity.Version, GeneratedAt: now, ExpiresAt: snapshot.ExpiresAt, Accounts: []capacity.Account{account}}
-		if probe.Validate(now) != nil {
-			account.Status = "unavailable"
-			account.Report = capacity.Report{}
-		}
 		groups[groupKey] = len(snapshot.Accounts)
-		snapshot.Accounts = append(snapshot.Accounts, account)
+		snapshot.Accounts = append(snapshot.Accounts, validAllowanceAccount(account, snapshot, now))
+	}
+	codexReports := <-codexDone
+	for _, i := range codexPending {
+		account := &snapshot.Accounts[i]
+		for _, a := range auths {
+			if a != nil && a.Index == account.ID {
+				if result, ok := codexReports[a.ID]; ok && result.err == nil {
+					account.Report, account.Plan, account.Status = result.report, result.plan, "ok"
+				}
+				break
+			}
+		}
+		*account = validAllowanceAccount(*account, snapshot, now)
 	}
 	// A canceled caller may have cut probes short; do not cache their failures.
-	if ctx.Err() != nil {
+	if c.Request.Context().Err() != nil {
 		c.Status(http.StatusServiceUnavailable)
 		return
 	}
 	h.allowanceMu.Lock()
+	// Collections can overlap; an older one that finishes late must not replace a newer one.
+	if current := h.allowanceSnapshot; current != nil && !current.GeneratedAt.Before(snapshot.GeneratedAt) {
+		h.allowanceMu.Unlock()
+		c.JSON(http.StatusOK, current)
+		return
+	}
 	h.allowanceSnapshot = &snapshot
 	h.allowanceMu.Unlock()
 	c.JSON(http.StatusOK, snapshot)
+}
+
+// validAllowanceAccount rejects malformed adapter data without discarding other providers' reports.
+func validAllowanceAccount(account capacity.Account, snapshot capacity.Snapshot, now time.Time) capacity.Account {
+	probe := capacity.Snapshot{Version: capacity.Version, GeneratedAt: now, ExpiresAt: snapshot.ExpiresAt, Accounts: []capacity.Account{account}}
+	if probe.Validate(now) != nil {
+		account.Status = "unavailable"
+		account.Report = capacity.Report{}
+	}
+	return account
 }
 
 // refreshAllowanceService records each fresh account from the service snapshot with its own expiry.
@@ -183,10 +209,15 @@ func observeAllowanceSnapshot(manager *coreauth.Manager, snapshot capacity.Snaps
 // codexAllowanceProbe is the wham/usage probe; tests replace it.
 var codexAllowanceProbe = coreauth.FetchCodexUsageReport
 
-const (
-	codexAllowanceSource = "cliproxy-codex"
-	// codexAllowanceTimeout bounds one account probe. Probes run in parallel, so a
-	// collection stays well inside the model-capacity request budget.
+const codexAllowanceSource = "cliproxy-codex"
+
+// Budgets are variables so tests can shorten them.
+var (
+	// allowanceCollectBudget keeps a collection inside model-capacity's 30 s request timeout.
+	allowanceCollectBudget = 25 * time.Second
+	// Codex probes share codexAllowanceBudget, each bounded by codexAllowanceTimeout; a probe
+	// still queued or running when the budget ends reports the account unavailable.
+	codexAllowanceBudget      = 20 * time.Second
 	codexAllowanceTimeout     = 8 * time.Second
 	codexAllowanceConcurrency = 4
 )
@@ -199,12 +230,15 @@ type codexAllowanceResult struct {
 	err    error
 }
 
+// isCodexAllowanceAuth selects Codex OAuth credentials. Codex API keys keep the plugin path.
 func isCodexAllowanceAuth(a *coreauth.Auth) bool {
-	return a != nil && !a.Disabled && nativeQuotaProvider(a) == "" && coreauth.IsCodexQuotaAuth(a)
+	return a != nil && !a.Disabled && nativeQuotaProvider(a) == "" && coreauth.IsCodexQuotaAuth(a) && a.AuthKind() == coreauth.AuthKindOAuth
 }
 
 // probeCodexAllowances probes every enabled Codex credential in parallel, keyed by auth ID.
 func (h *Handler) probeCodexAllowances(ctx context.Context, auths []*coreauth.Auth) map[string]codexAllowanceResult {
+	ctx, cancel := context.WithTimeout(ctx, codexAllowanceBudget)
+	defer cancel()
 	results := map[string]codexAllowanceResult{}
 	var mu sync.Mutex
 	var wg sync.WaitGroup
@@ -241,6 +275,10 @@ func (h *Handler) fetchCodexAllowance(ctx context.Context, a *coreauth.Auth) (ca
 	h.mu.Lock()
 	transport := h.apiCallTransport(a, "")
 	h.mu.Unlock()
+	// apiCallTransport builds a fresh transport per call; drop its pool after the probe.
+	if closer, ok := transport.(interface{ CloseIdleConnections() }); ok {
+		defer closer.CloseIdleConnections()
+	}
 	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	probeCtx, cancel := context.WithTimeout(ctx, codexAllowanceTimeout)
 	defer cancel()
