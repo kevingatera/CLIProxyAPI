@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -62,7 +63,16 @@ func (h *Handler) CollectAllowances(c *gin.Context) {
 		account := capacity.Account{ID: a.Index, CredentialIndexes: []string{a.Index}, Provider: a.Provider, Status: "unavailable", ObservedAt: now, ExpiresAt: snapshot.ExpiresAt, Source: "cliproxy-native", AdapterVersion: "1"}
 		var report pluginapi.QuotaFetchResponse
 		var err error
-		if provider != "" {
+		codex := provider == "" && coreauth.IsCodexQuotaAuth(a)
+		if codex {
+			account.Provider = "codex"
+			var codexReport capacity.Report
+			codexReport, account.Plan, err = h.fetchCodexAllowance(c.Request.Context(), a)
+			if err == nil {
+				account.Report = codexReport
+				account.Status = "ok"
+			}
+		} else if provider != "" {
 			report, _, err = h.fetchNativeQuota(c.Request.Context(), a)
 			account.Provider = provider
 		} else {
@@ -79,7 +89,7 @@ func (h *Handler) CollectAllowances(c *gin.Context) {
 			}
 			account.Source = "cliproxy-plugin"
 		}
-		if err == nil {
+		if err == nil && !codex {
 			data, marshalErr := json.Marshal(report)
 			if marshalErr == nil && json.Unmarshal(data, &account.Report) == nil {
 				for gi := range account.Report.Groups {
@@ -145,10 +155,59 @@ func observeAllowanceSnapshot(manager *coreauth.Manager, snapshot capacity.Snaps
 			continue
 		}
 		for _, index := range account.CredentialIndexes {
-			if a := byIndex[index]; a != nil {
+			// Codex routing keeps its own live usage observations; a snapshot up to ten
+			// minutes old must not replace them.
+			if a := byIndex[index]; a != nil && !coreauth.IsCodexQuotaAuth(a) {
 				manager.ObserveUnifiedQuotaUntil(a.ID, report, account.ObservedAt, expires)
 			}
 		}
+	}
+}
+
+// codexAllowanceProbe is the wham/usage probe; tests replace it.
+var codexAllowanceProbe = coreauth.FetchCodexUsageReport
+
+// codexAllowanceTimeout bounds one account probe so a slow upstream cannot stall the collector.
+const codexAllowanceTimeout = 10 * time.Second
+
+// fetchCodexAllowance reports one bucket per Codex usage window, named by the window length.
+// It returns the plan type for the account and group name. Tokens and emails never leave it.
+func (h *Handler) fetchCodexAllowance(ctx context.Context, a *coreauth.Auth) (capacity.Report, string, error) {
+	h.mu.Lock()
+	transport := h.apiCallTransport(a, "")
+	h.mu.Unlock()
+	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	probeCtx, cancel := context.WithTimeout(ctx, codexAllowanceTimeout)
+	defer cancel()
+	usage, err := codexAllowanceProbe(probeCtx, client, a)
+	if err != nil {
+		return capacity.Report{}, "", err
+	}
+	plan := strings.ToLower(strings.TrimSpace(usage.PlanType))
+	if plan == "" {
+		plan = "unknown"
+	}
+	group := capacity.Group{DisplayName: "Codex " + plan}
+	for _, w := range usage.Windows {
+		group.Buckets = append(group.Buckets, capacity.Bucket{
+			Scope:             "account",
+			Window:            codexWindowName(w.WindowSeconds),
+			RemainingFraction: min(max(1-w.UsedPercent/100, 0), 1),
+			ResetTime:         w.ResetAt.UTC().Format(time.RFC3339),
+		})
+	}
+	return capacity.Report{Groups: []capacity.Group{group}}, plan, nil
+}
+
+// codexWindowName names a window by its length, since some plans have only a weekly primary window.
+func codexWindowName(seconds int64) string {
+	switch {
+	case seconds <= 6*3600:
+		return "fiveHour"
+	case seconds >= 6*86400 && seconds <= 8*86400:
+		return "weekly"
+	default:
+		return fmt.Sprintf("%ds", seconds)
 	}
 }
 

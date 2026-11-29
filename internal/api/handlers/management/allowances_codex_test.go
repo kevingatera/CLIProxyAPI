@@ -1,0 +1,168 @@
+package management
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/kevingatera/model-capacity/capacity"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+)
+
+func collectAllowancesForTest(t *testing.T, manager *coreauth.Manager) capacity.Snapshot {
+	t.Helper()
+	key := "synthetic-collector-token-at-least-32-characters"
+	cfg := &config.Config{}
+	cfg.Routing.Allowances.CollectorKey = key
+	h := &Handler{cfg: cfg, authManager: manager}
+	router := gin.New()
+	router.GET("/capacity/v1/collect", h.CollectAllowances)
+	r := httptest.NewRequest(http.MethodGet, "/capacity/v1/collect", nil)
+	r.Header.Set("Authorization", "Bearer "+key)
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d", w.Code)
+	}
+	for _, secret := range []string{"synthetic-access-token", "synthetic-account-id", "person@example.com"} {
+		if strings.Contains(w.Body.String(), secret) {
+			t.Fatalf("collector output leaked %q", secret)
+		}
+	}
+	var snapshot capacity.Snapshot
+	if err := json.Unmarshal(w.Body.Bytes(), &snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if err := snapshot.Validate(time.Now()); err != nil {
+		t.Fatalf("snapshot invalid: %v", err)
+	}
+	return snapshot
+}
+
+func registerCodexAuth(t *testing.T, manager *coreauth.Manager, id string, disabled bool) {
+	t.Helper()
+	a := &coreauth.Auth{ID: id, Provider: "codex", Disabled: disabled, Status: coreauth.StatusActive, Label: "person@example.com",
+		Metadata: map[string]any{"access_token": "synthetic-access-token", "account_id": "synthetic-account-id", "email": "person@example.com"}}
+	if _, err := manager.Register(context.Background(), a); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCollectAllowancesReportsCodexWindows(t *testing.T) {
+	reset5h := time.Now().Add(2 * time.Hour).UTC().Truncate(time.Second)
+	resetWeek := time.Now().Add(72 * time.Hour).UTC().Truncate(time.Second)
+	original := codexAllowanceProbe
+	t.Cleanup(func() { codexAllowanceProbe = original })
+	probed := map[string]bool{}
+	codexAllowanceProbe = func(ctx context.Context, _ *http.Client, a *coreauth.Auth) (coreauth.CodexUsageReport, error) {
+		if _, ok := ctx.Deadline(); !ok {
+			t.Error("probe has no deadline")
+		}
+		probed[a.ID] = true
+		switch a.ID {
+		case "codex-team":
+			return coreauth.CodexUsageReport{PlanType: "Team", Windows: []coreauth.CodexUsageWindow{
+				{UsedPercent: 25, WindowSeconds: 18000, ResetAt: reset5h},
+				{UsedPercent: 140, WindowSeconds: 604800, ResetAt: resetWeek},
+			}}, nil
+		case "codex-plus":
+			// Some plans have only a weekly window, and it arrives as the primary one.
+			return coreauth.CodexUsageReport{PlanType: "plus", Windows: []coreauth.CodexUsageWindow{
+				{UsedPercent: 60, WindowSeconds: 604800, ResetAt: resetWeek},
+			}}, nil
+		default:
+			return coreauth.CodexUsageReport{}, errors.New("codex usage: status 401")
+		}
+	}
+	manager := coreauth.NewManager(nil, nil, nil)
+	registerCodexAuth(t, manager, "codex-team", false)
+	registerCodexAuth(t, manager, "codex-plus", false)
+	registerCodexAuth(t, manager, "codex-broken", false)
+	registerCodexAuth(t, manager, "codex-off", true)
+
+	snapshot := collectAllowancesForTest(t, manager)
+	if probed["codex-off"] {
+		t.Fatal("disabled credential was probed")
+	}
+	if len(snapshot.Accounts) != 3 {
+		t.Fatalf("want 3 accounts, got %+v", snapshot.Accounts)
+	}
+	byPlan := map[string]capacity.Account{}
+	for _, account := range snapshot.Accounts {
+		if account.Provider != "codex" || strings.HasPrefix(account.ID, "codex-") {
+			t.Fatalf("account not opaque codex: %+v", account)
+		}
+		byPlan[account.Plan] = account
+	}
+	broken := byPlan[""]
+	if broken.Status != "unavailable" || len(broken.Report.Groups) != 0 {
+		t.Fatalf("probe failure must be unavailable without allowance: %+v", broken)
+	}
+	team := byPlan["team"]
+	if team.Status != "ok" || len(team.Report.Groups) != 1 || team.Report.Groups[0].DisplayName != "Codex team" {
+		t.Fatalf("team report: %+v", team)
+	}
+	buckets := team.Report.Groups[0].Buckets
+	if len(buckets) != 2 || buckets[0].Window != "fiveHour" || buckets[0].RemainingFraction != 0.75 || buckets[0].Scope != "account" ||
+		buckets[0].ResetTime != reset5h.Format(time.RFC3339) || buckets[1].Window != "weekly" || buckets[1].RemainingFraction != 0 {
+		t.Fatalf("team buckets: %+v", buckets)
+	}
+	plus := byPlan["plus"].Report.Groups[0].Buckets
+	if len(plus) != 1 || plus[0].Window != "weekly" || plus[0].RemainingFraction != 0.4 || plus[0].ResetTime != resetWeek.Format(time.RFC3339) {
+		t.Fatalf("plus buckets: %+v", plus)
+	}
+}
+
+func TestCodexWindowName(t *testing.T) {
+	for seconds, want := range map[int64]string{18000: "fiveHour", 21600: "fiveHour", 604800: "weekly", 86400: "86400s", 2592000: "2592000s"} {
+		if got := codexWindowName(seconds); got != want {
+			t.Fatalf("codexWindowName(%d) = %q, want %q", seconds, got, want)
+		}
+	}
+}
+
+// The service snapshot must not replace Codex routing's own live observations.
+func TestObserveAllowanceSnapshotSkipsCodex(t *testing.T) {
+	cfg := &config.Config{Routing: config.RoutingConfig{UnifiedModels: config.UnifiedModels{Enabled: true, Models: []config.UnifiedModel{{ID: "allow-test", Routes: []config.UnifiedModelRoute{
+		{Provider: "codex", Source: "allow-codex-wire", Model: "allow-codex-wire", Plan: "included"},
+		{Provider: "allow-other", Source: "allow-other-wire", Model: "allow-other-wire", Plan: "included"},
+	}}}}}}
+	manager := coreauth.NewManager(nil, nil, nil)
+	manager.SetConfig(cfg)
+	for _, a := range []*coreauth.Auth{{ID: "allow-codex", Provider: "codex", Status: coreauth.StatusActive}, {ID: "allow-other", Provider: "allow-other", Status: coreauth.StatusActive}} {
+		if _, err := manager.Register(context.Background(), a); err != nil {
+			t.Fatal(err)
+		}
+		registry.GetGlobalRegistry().RegisterClient(a.ID, a.Provider, []*registry.ModelInfo{{ID: a.ID + "-wire"}, {ID: "cliproxy/allow-test"}})
+		id := a.ID
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
+	}
+	now := time.Now()
+	report := capacity.Report{Groups: []capacity.Group{{DisplayName: "plan", Buckets: []capacity.Bucket{{Scope: "account", Window: "weekly", RemainingFraction: 0.5, ResetTime: now.Add(time.Hour).Format(time.RFC3339)}}}}}
+	snapshot := capacity.Snapshot{Version: capacity.Version, GeneratedAt: now, ExpiresAt: now.Add(10 * time.Minute)}
+	for _, a := range manager.List() {
+		a.EnsureIndex()
+		snapshot.Accounts = append(snapshot.Accounts, capacity.Account{ID: a.Index, CredentialIndexes: []string{a.Index}, Provider: a.Provider, Status: "ok", ObservedAt: now, ExpiresAt: now.Add(10 * time.Minute), Source: "test", AdapterVersion: "1", Report: report})
+	}
+	observeAllowanceSnapshot(manager, snapshot, now)
+	routes := manager.UnifiedRoutes("cliproxy/allow-test", now)
+	if len(routes) != 2 {
+		t.Fatalf("routes: %+v", routes)
+	}
+	for _, route := range routes {
+		if route.AuthID == "allow-codex" && route.QuotaKnown {
+			t.Fatalf("codex route took the service snapshot: %+v", route)
+		}
+		if route.AuthID == "allow-other" && !route.QuotaKnown {
+			t.Fatalf("non-codex route lost the service snapshot: %+v", route)
+		}
+	}
+}

@@ -608,18 +608,6 @@ func codexCredentialOf(a *Auth, hostProxyURL string) codexUsageCredential {
 // fetchCodexUsage probes wham/usage and returns the result in observation form.
 // It sets no timeout; the refresher's context cancels it on Stop.
 func fetchCodexUsage(ctx context.Context, cred codexUsageCredential) (http.Header, error) {
-	if cred.token == "" || cred.accountID == "" {
-		return nil, fmt.Errorf("codex usage: missing access token or account_id")
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, codexUsageEndpoint, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Authorization", "Bearer "+cred.token)
-	req.Header.Set("Chatgpt-Account-Id", cred.accountID)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", codexCLIUserAgent)
-
 	client := &http.Client{}
 	if cred.proxyURL != "" {
 		transport, _, errProxy := proxyutil.BuildHTTPTransport(cred.proxyURL)
@@ -631,6 +619,26 @@ func fetchCodexUsage(ctx context.Context, cred codexUsageCredential) (http.Heade
 			client.Transport = transport
 		}
 	}
+	body, err := readCodexUsage(ctx, client, cred)
+	if err != nil {
+		return nil, err
+	}
+	return parseCodexUsage(body)
+}
+
+// readCodexUsage sends one wham/usage request and returns the bounded body of a 2xx reply.
+func readCodexUsage(ctx context.Context, client *http.Client, cred codexUsageCredential) ([]byte, error) {
+	if cred.token == "" || cred.accountID == "" {
+		return nil, fmt.Errorf("codex usage: missing access token or account_id")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, codexUsageEndpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+cred.token)
+	req.Header.Set("Chatgpt-Account-Id", cred.accountID)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", codexCLIUserAgent)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -643,11 +651,7 @@ func fetchCodexUsage(ctx context.Context, cred codexUsageCredential) (http.Heade
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("codex usage: status %d", resp.StatusCode)
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, quotaUsageBodyLimit))
-	if err != nil {
-		return nil, err
-	}
-	return parseCodexUsage(body)
+	return io.ReadAll(io.LimitReader(resp.Body, quotaUsageBodyLimit))
 }
 
 // parseCodexUsage converts a wham/usage payload into the X-Codex-* observation
