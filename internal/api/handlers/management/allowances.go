@@ -39,18 +39,60 @@ func (h *Handler) CollectAllowances(c *gin.Context) {
 		c.Status(http.StatusServiceUnavailable)
 		return
 	}
-	// The lock guards only the cache, so a slow provider never blocks other collectors.
-	h.allowanceMu.Lock()
-	cached := h.allowanceSnapshot
-	h.allowanceMu.Unlock()
-	now := time.Now().UTC()
-	if cached != nil && now.Sub(cached.GeneratedAt) < 5*time.Minute {
-		c.JSON(http.StatusOK, cached)
+	snapshot, err := h.allowanceSnapshotFor(c.Request.Context())
+	if err != nil {
+		c.Status(http.StatusServiceUnavailable)
 		return
 	}
-	// model-capacity waits 30 s; the whole collection must answer before that.
-	ctx, cancel := context.WithTimeout(c.Request.Context(), allowanceCollectBudget)
+	c.JSON(http.StatusOK, snapshot)
+}
+
+// allowanceFlight is one collection shared by every caller that misses the cache meanwhile.
+type allowanceFlight struct {
+	done     chan struct{}
+	snapshot *capacity.Snapshot
+}
+
+// allowanceSnapshotFor returns the cached snapshot, or joins (or starts) the one collection in
+// flight. The collection does not depend on any caller: a caller that gives up stops waiting,
+// and the result is still cached for the next one.
+func (h *Handler) allowanceSnapshotFor(ctx context.Context) (*capacity.Snapshot, error) {
+	h.allowanceMu.Lock()
+	if cached := h.allowanceSnapshot; cached != nil && time.Since(cached.GeneratedAt) < 5*time.Minute {
+		h.allowanceMu.Unlock()
+		return cached, nil
+	}
+	flight := h.allowanceFlight
+	if flight == nil {
+		flight = &allowanceFlight{done: make(chan struct{})}
+		h.allowanceFlight = flight
+		go h.runAllowanceFlight(flight)
+	}
+	h.allowanceMu.Unlock()
+	select {
+	case <-flight.done:
+		return flight.snapshot, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (h *Handler) runAllowanceFlight(flight *allowanceFlight) {
+	// model-capacity waits 30 s; the whole collection must finish before that.
+	ctx, cancel := context.WithTimeout(context.Background(), allowanceCollectBudget)
 	defer cancel()
+	snapshot := h.collectAllowanceSnapshot(ctx)
+	h.allowanceMu.Lock()
+	h.allowanceSnapshot = snapshot
+	h.allowanceFlight = nil
+	flight.snapshot = snapshot
+	h.allowanceMu.Unlock()
+	close(flight.done)
+}
+
+// collectAllowanceSnapshot asks every enabled credential's provider for its allowance.
+func (h *Handler) collectAllowanceSnapshot(ctx context.Context) *capacity.Snapshot {
+	now := time.Now().UTC()
 	auths := h.authManager.List()
 	// Codex probes run alongside the provider loop below, within a shorter budget.
 	codexDone := make(chan map[string]codexAllowanceResult, 1)
@@ -131,21 +173,7 @@ func (h *Handler) CollectAllowances(c *gin.Context) {
 		}
 		*account = validAllowanceAccount(*account, snapshot, now)
 	}
-	// A canceled caller may have cut probes short; do not cache their failures.
-	if c.Request.Context().Err() != nil {
-		c.Status(http.StatusServiceUnavailable)
-		return
-	}
-	h.allowanceMu.Lock()
-	// Collections can overlap; an older one that finishes late must not replace a newer one.
-	if current := h.allowanceSnapshot; current != nil && !current.GeneratedAt.Before(snapshot.GeneratedAt) {
-		h.allowanceMu.Unlock()
-		c.JSON(http.StatusOK, current)
-		return
-	}
-	h.allowanceSnapshot = &snapshot
-	h.allowanceMu.Unlock()
-	c.JSON(http.StatusOK, snapshot)
+	return &snapshot
 }
 
 // validAllowanceAccount rejects malformed adapter data without discarding other providers' reports.
@@ -272,17 +300,13 @@ func (h *Handler) probeCodexAllowances(ctx context.Context, auths []*coreauth.Au
 // fetchCodexAllowance reports one bucket per Codex usage window, named by the window length,
 // and the plan type for the account and group name. Tokens and emails never leave it.
 func (h *Handler) fetchCodexAllowance(ctx context.Context, a *coreauth.Auth) (capacity.Report, string, error) {
+	// Same proxy precedence as the quota-aware selector's own probes.
 	h.mu.Lock()
-	transport := h.apiCallTransport(a, "")
+	hostProxyURL := h.cfg.ProxyURL
 	h.mu.Unlock()
-	// apiCallTransport builds a fresh transport per call; drop its pool after the probe.
-	if closer, ok := transport.(interface{ CloseIdleConnections() }); ok {
-		defer closer.CloseIdleConnections()
-	}
-	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	probeCtx, cancel := context.WithTimeout(ctx, codexAllowanceTimeout)
 	defer cancel()
-	usage, err := codexAllowanceProbe(probeCtx, client, a)
+	usage, err := codexAllowanceProbe(probeCtx, a, hostProxyURL)
 	if err != nil {
 		return capacity.Report{}, "", err
 	}

@@ -69,6 +69,7 @@ type Handler struct {
 	usageStats              *usage.RequestStatistics
 	allowanceMu             sync.Mutex
 	allowanceSnapshot       *capacity.Snapshot
+	allowanceFlight         *allowanceFlight
 }
 
 type configReloadSnapshot struct {

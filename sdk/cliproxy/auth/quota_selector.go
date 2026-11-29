@@ -608,22 +608,34 @@ func codexCredentialOf(a *Auth, hostProxyURL string) codexUsageCredential {
 // fetchCodexUsage probes wham/usage and returns the result in observation form.
 // It sets no timeout; the refresher's context cancels it on Stop.
 func fetchCodexUsage(ctx context.Context, cred codexUsageCredential) (http.Header, error) {
-	client := &http.Client{}
-	if cred.proxyURL != "" {
-		transport, _, errProxy := proxyutil.BuildHTTPTransport(cred.proxyURL)
-		if errProxy != nil {
-			return nil, fmt.Errorf("codex usage: proxy: %w", errProxy)
-		}
-		if transport != nil {
-			defer transport.CloseIdleConnections()
-			client.Transport = transport
-		}
+	client, cleanup, err := codexUsageClient(cred.proxyURL)
+	if err != nil {
+		return nil, err
 	}
+	defer cleanup()
 	body, err := readCodexUsage(ctx, client, cred)
 	if err != nil {
 		return nil, err
 	}
 	return parseCodexUsage(body)
+}
+
+// codexUsageClient builds the probe client for a proxy setting. An empty or inherit setting
+// uses the default transport (environment proxies); an invalid one is an error, never direct.
+func codexUsageClient(proxyURL string) (*http.Client, func(), error) {
+	client := &http.Client{}
+	if proxyURL == "" {
+		return client, func() {}, nil
+	}
+	transport, _, errProxy := proxyutil.BuildHTTPTransport(proxyURL)
+	if errProxy != nil {
+		return nil, nil, fmt.Errorf("codex usage: proxy: %w", errProxy)
+	}
+	if transport == nil {
+		return client, func() {}, nil
+	}
+	client.Transport = transport
+	return client, transport.CloseIdleConnections, nil
 }
 
 // readCodexUsage sends one wham/usage request and returns the bounded body of a 2xx reply.

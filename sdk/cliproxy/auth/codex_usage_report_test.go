@@ -1,6 +1,8 @@
 package auth
 
 import (
+	"context"
+	"strings"
 	"testing"
 	"time"
 )
@@ -102,6 +104,44 @@ func TestParseCodexUsageReportRejectsLooseNumbers(t *testing.T) {
 	} {
 		if _, err := ParseCodexUsageReport([]byte(body), now); err == nil {
 			t.Fatalf("want an error for %s", body)
+		}
+	}
+}
+
+func TestParseCodexUsageReportRejectsOutOfRangeAndBadFlags(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	window := func(used string) string {
+		return `"primary_window":{"used_percent":` + used + `,"limit_window_seconds":18000,"reset_at":1800086400}`
+	}
+	for _, body := range []string{
+		`{"rate_limit":{` + window("-1") + `}}`,
+		`{"rate_limit":{` + window("100.5") + `}}`,
+		`{"rate_limit":{"allowed":"maybe",` + window("10") + `}}`,
+		`{"rate_limit":{"limit_reached":1,` + window("10") + `}}`,
+	} {
+		if _, err := ParseCodexUsageReport([]byte(body), now); err == nil {
+			t.Fatalf("want an error for %s", body)
+		}
+	}
+	if r, err := ParseCodexUsageReport([]byte(`{"rate_limit":{"allowed":null,`+window("100")+`}}`), now); err != nil || r.LimitReached {
+		t.Fatalf("null flag or 100%% usage rejected: %+v %v", r, err)
+	}
+}
+
+// An invalid explicit proxy fails the probe instead of falling back to a direct request.
+func TestFetchCodexUsageReportInvalidProxyFails(t *testing.T) {
+	a := &Auth{ID: "c", Provider: "codex", Metadata: map[string]any{"access_token": "synthetic", "account_id": "synthetic"}}
+	for _, setup := range []func(){
+		func() { a.ProxyURL = "gopher://proxy.invalid:70" },
+		func() { a.ProxyURL = "" },
+	} {
+		setup()
+		host := ""
+		if a.ProxyURL == "" {
+			host = "gopher://proxy.invalid:70"
+		}
+		if _, err := FetchCodexUsageReport(context.Background(), a, host); err == nil || !strings.Contains(err.Error(), "proxy") {
+			t.Fatalf("want a proxy error, got %v", err)
 		}
 	}
 }

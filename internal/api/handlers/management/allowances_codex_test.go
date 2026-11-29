@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -64,7 +65,7 @@ func TestCollectAllowancesReportsCodexWindows(t *testing.T) {
 	t.Cleanup(func() { codexAllowanceProbe = original })
 	var probedMu sync.Mutex
 	probed := map[string]bool{}
-	codexAllowanceProbe = func(ctx context.Context, _ *http.Client, a *coreauth.Auth) (coreauth.CodexUsageReport, error) {
+	codexAllowanceProbe = func(ctx context.Context, a *coreauth.Auth, _ string) (coreauth.CodexUsageReport, error) {
 		if _, ok := ctx.Deadline(); !ok {
 			t.Error("probe has no deadline")
 		}
@@ -181,7 +182,7 @@ func TestCollectAllowancesCodexBlockPlanAndParallelProbes(t *testing.T) {
 	t.Cleanup(func() { codexAllowanceProbe = original })
 	started := make(chan struct{}, 2)
 	release := make(chan struct{})
-	codexAllowanceProbe = func(ctx context.Context, _ *http.Client, a *coreauth.Auth) (coreauth.CodexUsageReport, error) {
+	codexAllowanceProbe = func(ctx context.Context, a *coreauth.Auth, _ string) (coreauth.CodexUsageReport, error) {
 		started <- struct{}{}
 		select {
 		case <-release:
@@ -219,36 +220,11 @@ func TestCollectAllowancesCodexBlockPlanAndParallelProbes(t *testing.T) {
 	}
 }
 
-func TestCollectAllowancesCanceledCallerIsNotCached(t *testing.T) {
-	original := codexAllowanceProbe
-	t.Cleanup(func() { codexAllowanceProbe = original })
-	ctx, cancel := context.WithCancel(context.Background())
-	codexAllowanceProbe = func(probeCtx context.Context, _ *http.Client, _ *coreauth.Auth) (coreauth.CodexUsageReport, error) {
-		cancel()
-		<-probeCtx.Done()
-		return coreauth.CodexUsageReport{}, probeCtx.Err()
-	}
-	manager := coreauth.NewManager(nil, nil, nil)
-	registerCodexAuth(t, manager, "codex-team", false)
-	key := "synthetic-collector-token-at-least-32-characters"
-	cfg := &config.Config{}
-	cfg.Routing.Allowances.CollectorKey = key
-	h := &Handler{cfg: cfg, authManager: manager}
-	router := gin.New()
-	router.GET("/capacity/v1/collect", h.CollectAllowances)
-	r := httptest.NewRequest(http.MethodGet, "/capacity/v1/collect", nil).WithContext(ctx)
-	r.Header.Set("Authorization", "Bearer "+key)
-	router.ServeHTTP(httptest.NewRecorder(), r)
-	if h.allowanceSnapshot != nil {
-		t.Fatal("snapshot from a canceled collection was cached")
-	}
-}
-
 // A Codex API key is not probed and keeps the plugin path (none here, so it is not reported).
 func TestCollectAllowancesSkipsCodexAPIKey(t *testing.T) {
 	original := codexAllowanceProbe
 	t.Cleanup(func() { codexAllowanceProbe = original })
-	codexAllowanceProbe = func(context.Context, *http.Client, *coreauth.Auth) (coreauth.CodexUsageReport, error) {
+	codexAllowanceProbe = func(context.Context, *coreauth.Auth, string) (coreauth.CodexUsageReport, error) {
 		t.Error("API-key credential was probed")
 		return coreauth.CodexUsageReport{}, errors.New("unexpected")
 	}
@@ -269,7 +245,7 @@ func TestCollectAllowancesCodexBudget(t *testing.T) {
 		codexAllowanceProbe, codexAllowanceBudget, codexAllowanceTimeout = originalProbe, originalBudget, originalTimeout
 	})
 	codexAllowanceBudget, codexAllowanceTimeout = 200*time.Millisecond, time.Second
-	codexAllowanceProbe = func(ctx context.Context, _ *http.Client, _ *coreauth.Auth) (coreauth.CodexUsageReport, error) {
+	codexAllowanceProbe = func(ctx context.Context, _ *coreauth.Auth, _ string) (coreauth.CodexUsageReport, error) {
 		<-ctx.Done()
 		return coreauth.CodexUsageReport{}, ctx.Err()
 	}
@@ -292,34 +268,64 @@ func TestCollectAllowancesCodexBudget(t *testing.T) {
 	}
 }
 
-// A collection that finishes after a newer one was cached returns and keeps the newer one.
-func TestCollectAllowancesKeepsNewerSnapshot(t *testing.T) {
-	original := codexAllowanceProbe
-	t.Cleanup(func() { codexAllowanceProbe = original })
-	key := "synthetic-collector-token-at-least-32-characters"
-	cfg := &config.Config{}
-	cfg.Routing.Allowances.CollectorKey = key
-	manager := coreauth.NewManager(nil, nil, nil)
-	registerCodexAuth(t, manager, "codex-team", false)
-	h := &Handler{cfg: cfg, authManager: manager}
-	newer := &capacity.Snapshot{Version: capacity.Version, GeneratedAt: time.Now().Add(time.Second).UTC(), ExpiresAt: time.Now().Add(10 * time.Minute).UTC(), Accounts: []capacity.Account{}}
-	codexAllowanceProbe = func(context.Context, *http.Client, *coreauth.Auth) (coreauth.CodexUsageReport, error) {
-		h.allowanceMu.Lock()
-		h.allowanceSnapshot = newer
-		h.allowanceMu.Unlock()
-		return coreauth.CodexUsageReport{}, errors.New("codex usage: status 500")
-	}
+func collectRequest(h *Handler, ctx context.Context) *httptest.ResponseRecorder {
+	key := h.cfg.Routing.Allowances.CollectorKey
 	router := gin.New()
 	router.GET("/capacity/v1/collect", h.CollectAllowances)
-	r := httptest.NewRequest(http.MethodGet, "/capacity/v1/collect", nil)
+	r := httptest.NewRequest(http.MethodGet, "/capacity/v1/collect", nil).WithContext(ctx)
 	r.Header.Set("Authorization", "Bearer "+key)
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, r)
-	var got capacity.Snapshot
-	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
-		t.Fatal(err)
+	return w
+}
+
+func newCollectorHandler(manager *coreauth.Manager) *Handler {
+	cfg := &config.Config{}
+	cfg.Routing.Allowances.CollectorKey = "synthetic-collector-token-at-least-32-characters"
+	return &Handler{cfg: cfg, authManager: manager}
+}
+
+// Callers that miss the cache together share one collection, and a caller that gives up
+// gets 503 while the collection still finishes and is cached for the next caller.
+func TestCollectAllowancesSharesOneCollection(t *testing.T) {
+	original := codexAllowanceProbe
+	t.Cleanup(func() { codexAllowanceProbe = original })
+	var calls atomic.Int32
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	codexAllowanceProbe = func(ctx context.Context, _ *coreauth.Auth, _ string) (coreauth.CodexUsageReport, error) {
+		calls.Add(1)
+		started <- struct{}{}
+		<-release
+		return coreauth.CodexUsageReport{PlanType: "team", Windows: []coreauth.CodexUsageWindow{{UsedPercent: 10, WindowSeconds: 18000, ResetAt: time.Now().Add(time.Hour)}}}, nil
 	}
-	if h.allowanceSnapshot != newer || len(got.Accounts) != 0 {
-		t.Fatalf("older collection replaced the newer snapshot: %+v", got)
+	manager := coreauth.NewManager(nil, nil, nil)
+	registerCodexAuth(t, manager, "codex-team", false)
+	h := newCollectorHandler(manager)
+
+	impatient, cancel := context.WithCancel(context.Background())
+	first := make(chan int, 1)
+	go func() { first <- collectRequest(h, impatient).Code }()
+	<-started
+	second := make(chan *httptest.ResponseRecorder, 1)
+	go func() { second <- collectRequest(h, context.Background()) }()
+	cancel()
+	if code := <-first; code != http.StatusServiceUnavailable {
+		t.Fatalf("impatient caller got %d", code)
+	}
+	close(release)
+	w := <-second
+	var got capacity.Snapshot
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != http.StatusOK {
+		t.Fatalf("waiting caller: %d %v", w.Code, err)
+	}
+	if len(got.Accounts) != 1 || got.Accounts[0].Status != "ok" {
+		t.Fatalf("shared collection result: %+v", got.Accounts)
+	}
+	if n := calls.Load(); n != 1 {
+		t.Fatalf("probe ran %d times, want 1", n)
+	}
+	if third := collectRequest(h, context.Background()); third.Code != http.StatusOK || calls.Load() != 1 {
+		t.Fatal("cached snapshot not reused")
 	}
 }

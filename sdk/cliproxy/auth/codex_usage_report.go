@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"net/http"
 	"strconv"
 	"strings"
 	"time"
@@ -31,16 +30,20 @@ type CodexUsageReport struct {
 // IsCodexQuotaAuth reports whether a credential is served by the Codex executor.
 func IsCodexQuotaAuth(a *Auth) bool { return isCodexQuotaAuth(a) }
 
-// FetchCodexUsageReport probes wham/usage for a Codex credential with the given client.
-// The caller owns the timeout and the transport (proxy selection).
-func FetchCodexUsageReport(ctx context.Context, client *http.Client, a *Auth) (CodexUsageReport, error) {
+// FetchCodexUsageReport probes wham/usage for a Codex credential with the same proxy
+// precedence as the quota-aware selector: the credential's proxy, then hostProxyURL, then
+// environment proxies. The caller owns the timeout.
+func FetchCodexUsageReport(ctx context.Context, a *Auth, hostProxyURL string) (CodexUsageReport, error) {
 	if a == nil {
 		return CodexUsageReport{}, fmt.Errorf("codex usage: no credential")
 	}
-	if client == nil {
-		client = &http.Client{}
+	cred := codexCredentialOf(a, strings.TrimSpace(hostProxyURL))
+	client, cleanup, err := codexUsageClient(cred.proxyURL)
+	if err != nil {
+		return CodexUsageReport{}, err
 	}
-	body, err := readCodexUsage(ctx, client, codexCredentialOf(a, ""))
+	defer cleanup()
+	body, err := readCodexUsage(ctx, client, cred)
 	if err != nil {
 		return CodexUsageReport{}, err
 	}
@@ -72,7 +75,12 @@ func ParseCodexUsageReport(body []byte, now time.Time) (CodexUsageReport, error)
 	if plan := firstResult(root, "plan_type", "planType"); plan.Type == gjson.String {
 		report.PlanType = strings.TrimSpace(plan.Str)
 	}
-	report.LimitReached = !codexUsageBool(firstResult(rl, "allowed"), true) || codexUsageBool(firstResult(rl, "limit_reached", "limitReached"), false)
+	allowed, okAllowed := codexUsageBool(firstResult(rl, "allowed"), true)
+	reached, okReached := codexUsageBool(firstResult(rl, "limit_reached", "limitReached"), false)
+	if !okAllowed || !okReached {
+		return CodexUsageReport{}, fmt.Errorf("codex usage: invalid block flag")
+	}
+	report.LimitReached = !allowed || reached
 	for _, w := range []gjson.Result{firstResult(rl, "primary_window", "primaryWindow"), firstResult(rl, "secondary_window", "secondaryWindow")} {
 		if !w.Exists() || w.Type == gjson.Null {
 			continue
@@ -82,7 +90,7 @@ func ParseCodexUsageReport(body []byte, now time.Time) (CodexUsageReport, error)
 		}
 		used, okUsed := codexUsageNumber(firstResult(w, "used_percent", "usedPercent"))
 		length, okLength := codexUsageSeconds(firstResult(w, "limit_window_seconds", "limitWindowSeconds"), codexMaxWindowSeconds)
-		if !okUsed || !okLength {
+		if !okUsed || !okLength || used < 0 || used > 100 {
 			return CodexUsageReport{}, fmt.Errorf("codex usage: window lacks usage or length")
 		}
 		window := CodexUsageWindow{UsedPercent: used, WindowSeconds: length}
@@ -101,19 +109,23 @@ func ParseCodexUsageReport(body []byte, now time.Time) (CodexUsageReport, error)
 	return report, nil
 }
 
-// codexUsageBool reads a JSON boolean or boolean string, else the fallback.
-func codexUsageBool(v gjson.Result, fallback bool) bool {
+// codexUsageBool reads a JSON boolean or boolean string. An absent or null value gives the
+// fallback; any other value is invalid.
+func codexUsageBool(v gjson.Result, fallback bool) (bool, bool) {
 	switch v.Type {
 	case gjson.True:
-		return true
+		return true, true
 	case gjson.False:
-		return false
+		return false, true
+	case gjson.Null:
+		return fallback, true
 	case gjson.String:
 		if b, err := strconv.ParseBool(strings.TrimSpace(v.Str)); err == nil {
-			return b
+			return b, true
 		}
+		return false, false
 	}
-	return fallback
+	return fallback, !v.Exists()
 }
 
 const (
