@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -61,12 +62,15 @@ func TestCollectAllowancesReportsCodexWindows(t *testing.T) {
 	resetWeek := time.Now().Add(72 * time.Hour).UTC().Truncate(time.Second)
 	original := codexAllowanceProbe
 	t.Cleanup(func() { codexAllowanceProbe = original })
+	var probedMu sync.Mutex
 	probed := map[string]bool{}
 	codexAllowanceProbe = func(ctx context.Context, _ *http.Client, a *coreauth.Auth) (coreauth.CodexUsageReport, error) {
 		if _, ok := ctx.Deadline(); !ok {
 			t.Error("probe has no deadline")
 		}
+		probedMu.Lock()
 		probed[a.ID] = true
+		probedMu.Unlock()
 		switch a.ID {
 		case "codex-team":
 			return coreauth.CodexUsageReport{PlanType: "Team", Windows: []coreauth.CodexUsageWindow{
@@ -150,7 +154,11 @@ func TestObserveAllowanceSnapshotSkipsCodex(t *testing.T) {
 	snapshot := capacity.Snapshot{Version: capacity.Version, GeneratedAt: now, ExpiresAt: now.Add(10 * time.Minute)}
 	for _, a := range manager.List() {
 		a.EnsureIndex()
-		snapshot.Accounts = append(snapshot.Accounts, capacity.Account{ID: a.Index, CredentialIndexes: []string{a.Index}, Provider: a.Provider, Status: "ok", ObservedAt: now, ExpiresAt: now.Add(10 * time.Minute), Source: "test", AdapterVersion: "1", Report: report})
+		source := "cliproxy-plugin"
+		if a.Provider == "codex" {
+			source = codexAllowanceSource
+		}
+		snapshot.Accounts = append(snapshot.Accounts, capacity.Account{ID: a.Index, CredentialIndexes: []string{a.Index}, Provider: a.Provider, Status: "ok", ObservedAt: now, ExpiresAt: now.Add(10 * time.Minute), Source: source, AdapterVersion: "1", Report: report})
 	}
 	observeAllowanceSnapshot(manager, snapshot, now)
 	routes := manager.UnifiedRoutes("cliproxy/allow-test", now)
@@ -164,5 +172,74 @@ func TestObserveAllowanceSnapshotSkipsCodex(t *testing.T) {
 		if route.AuthID == "allow-other" && !route.QuotaKnown {
 			t.Fatalf("non-codex route lost the service snapshot: %+v", route)
 		}
+	}
+}
+
+func TestCollectAllowancesCodexBlockPlanAndParallelProbes(t *testing.T) {
+	reset := time.Now().Add(2 * time.Hour).UTC().Truncate(time.Second)
+	original := codexAllowanceProbe
+	t.Cleanup(func() { codexAllowanceProbe = original })
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	codexAllowanceProbe = func(ctx context.Context, _ *http.Client, a *coreauth.Auth) (coreauth.CodexUsageReport, error) {
+		started <- struct{}{}
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return coreauth.CodexUsageReport{}, ctx.Err()
+		}
+		windows := []coreauth.CodexUsageWindow{{UsedPercent: 80, WindowSeconds: 18000, ResetAt: reset}}
+		if a.ID == "codex-blocked" {
+			return coreauth.CodexUsageReport{PlanType: "Team", LimitReached: true, Windows: windows}, nil
+		}
+		return coreauth.CodexUsageReport{PlanType: "<b>pro</b>", Windows: windows}, nil
+	}
+	go func() {
+		// Both probes must be in flight at once before either may finish.
+		<-started
+		<-started
+		close(release)
+	}()
+	manager := coreauth.NewManager(nil, nil, nil)
+	registerCodexAuth(t, manager, "codex-blocked", false)
+	registerCodexAuth(t, manager, "codex-odd-plan", false)
+	snapshot := collectAllowancesForTest(t, manager)
+	plans := map[string]capacity.Bucket{}
+	for _, account := range snapshot.Accounts {
+		if account.Source != codexAllowanceSource || account.Status != "ok" {
+			t.Fatalf("account: %+v", account)
+		}
+		plans[account.Plan] = account.Report.Groups[0].Buckets[0]
+	}
+	if b, ok := plans["team"]; !ok || b.RemainingFraction != 0 || b.ResetTime != reset.Format(time.RFC3339) {
+		t.Fatalf("blocked account advertises room: %+v", plans)
+	}
+	if b, ok := plans["unknown"]; !ok || b.RemainingFraction < 0.19 || b.RemainingFraction > 0.21 {
+		t.Fatalf("unexpected plan label passed through: %+v", plans)
+	}
+}
+
+func TestCollectAllowancesCanceledCallerIsNotCached(t *testing.T) {
+	original := codexAllowanceProbe
+	t.Cleanup(func() { codexAllowanceProbe = original })
+	ctx, cancel := context.WithCancel(context.Background())
+	codexAllowanceProbe = func(probeCtx context.Context, _ *http.Client, _ *coreauth.Auth) (coreauth.CodexUsageReport, error) {
+		cancel()
+		<-probeCtx.Done()
+		return coreauth.CodexUsageReport{}, probeCtx.Err()
+	}
+	manager := coreauth.NewManager(nil, nil, nil)
+	registerCodexAuth(t, manager, "codex-team", false)
+	key := "synthetic-collector-token-at-least-32-characters"
+	cfg := &config.Config{}
+	cfg.Routing.Allowances.CollectorKey = key
+	h := &Handler{cfg: cfg, authManager: manager}
+	router := gin.New()
+	router.GET("/capacity/v1/collect", h.CollectAllowances)
+	r := httptest.NewRequest(http.MethodGet, "/capacity/v1/collect", nil).WithContext(ctx)
+	r.Header.Set("Authorization", "Bearer "+key)
+	router.ServeHTTP(httptest.NewRecorder(), r)
+	if h.allowanceSnapshot != nil {
+		t.Fatal("snapshot from a canceled collection was cached")
 	}
 }

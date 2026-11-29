@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -37,16 +39,21 @@ func (h *Handler) CollectAllowances(c *gin.Context) {
 		c.Status(http.StatusServiceUnavailable)
 		return
 	}
+	// The lock guards only the cache, so a slow provider never blocks other collectors.
 	h.allowanceMu.Lock()
-	defer h.allowanceMu.Unlock()
+	cached := h.allowanceSnapshot
+	h.allowanceMu.Unlock()
 	now := time.Now().UTC()
-	if h.allowanceSnapshot != nil && now.Sub(h.allowanceSnapshot.GeneratedAt) < 5*time.Minute {
-		c.JSON(http.StatusOK, h.allowanceSnapshot)
+	if cached != nil && now.Sub(cached.GeneratedAt) < 5*time.Minute {
+		c.JSON(http.StatusOK, cached)
 		return
 	}
+	ctx := c.Request.Context()
+	auths := h.authManager.List()
+	codexReports := h.probeCodexAllowances(ctx, auths)
 	snapshot := capacity.Snapshot{Version: capacity.Version, GeneratedAt: now, ExpiresAt: now.Add(10 * time.Minute), Accounts: []capacity.Account{}}
 	groups := map[string]int{}
-	for _, a := range h.authManager.List() {
+	for _, a := range auths {
 		if a == nil || a.Disabled {
 			continue
 		}
@@ -63,17 +70,19 @@ func (h *Handler) CollectAllowances(c *gin.Context) {
 		account := capacity.Account{ID: a.Index, CredentialIndexes: []string{a.Index}, Provider: a.Provider, Status: "unavailable", ObservedAt: now, ExpiresAt: snapshot.ExpiresAt, Source: "cliproxy-native", AdapterVersion: "1"}
 		var report pluginapi.QuotaFetchResponse
 		var err error
-		codex := provider == "" && coreauth.IsCodexQuotaAuth(a)
+		codex := isCodexAllowanceAuth(a)
 		if codex {
 			account.Provider = "codex"
-			var codexReport capacity.Report
-			codexReport, account.Plan, err = h.fetchCodexAllowance(c.Request.Context(), a)
+			account.Source = codexAllowanceSource
+			result := codexReports[a.ID]
+			err = result.err
 			if err == nil {
-				account.Report = codexReport
+				account.Report = result.report
+				account.Plan = result.plan
 				account.Status = "ok"
 			}
 		} else if provider != "" {
-			report, _, err = h.fetchNativeQuota(c.Request.Context(), a)
+			report, _, err = h.fetchNativeQuota(ctx, a)
 			account.Provider = provider
 		} else {
 			h.mu.Lock()
@@ -83,7 +92,7 @@ func (h *Handler) CollectAllowances(c *gin.Context) {
 				continue
 			}
 			var handled bool
-			report, handled, err = host.FetchQuota(c.Request.Context(), pluginapi.QuotaFetchRequest{AuthIndex: a.Index, AuthID: a.ID, Provider: a.Provider, Metadata: a.Metadata, Attributes: a.Attributes})
+			report, handled, err = host.FetchQuota(ctx, pluginapi.QuotaFetchRequest{AuthIndex: a.Index, AuthID: a.ID, Provider: a.Provider, Metadata: a.Metadata, Attributes: a.Attributes})
 			if !handled {
 				continue
 			}
@@ -112,7 +121,14 @@ func (h *Handler) CollectAllowances(c *gin.Context) {
 		groups[groupKey] = len(snapshot.Accounts)
 		snapshot.Accounts = append(snapshot.Accounts, account)
 	}
+	// A canceled caller may have cut probes short; do not cache their failures.
+	if ctx.Err() != nil {
+		c.Status(http.StatusServiceUnavailable)
+		return
+	}
+	h.allowanceMu.Lock()
 	h.allowanceSnapshot = &snapshot
+	h.allowanceMu.Unlock()
 	c.JSON(http.StatusOK, snapshot)
 }
 
@@ -155,9 +171,9 @@ func observeAllowanceSnapshot(manager *coreauth.Manager, snapshot capacity.Snaps
 			continue
 		}
 		for _, index := range account.CredentialIndexes {
-			// Codex routing keeps its own live usage observations; a snapshot up to ten
-			// minutes old must not replace them.
-			if a := byIndex[index]; a != nil && !coreauth.IsCodexQuotaAuth(a) {
+			// Codex routing keeps its own live usage observations; this collector's Codex
+			// report, up to ten minutes old, must not replace them.
+			if a := byIndex[index]; a != nil && account.Source != codexAllowanceSource {
 				manager.ObserveUnifiedQuotaUntil(a.ID, report, account.ObservedAt, expires)
 			}
 		}
@@ -167,11 +183,60 @@ func observeAllowanceSnapshot(manager *coreauth.Manager, snapshot capacity.Snaps
 // codexAllowanceProbe is the wham/usage probe; tests replace it.
 var codexAllowanceProbe = coreauth.FetchCodexUsageReport
 
-// codexAllowanceTimeout bounds one account probe so a slow upstream cannot stall the collector.
-const codexAllowanceTimeout = 10 * time.Second
+const (
+	codexAllowanceSource = "cliproxy-codex"
+	// codexAllowanceTimeout bounds one account probe. Probes run in parallel, so a
+	// collection stays well inside the model-capacity request budget.
+	codexAllowanceTimeout     = 8 * time.Second
+	codexAllowanceConcurrency = 4
+)
 
-// fetchCodexAllowance reports one bucket per Codex usage window, named by the window length.
-// It returns the plan type for the account and group name. Tokens and emails never leave it.
+var codexPlanPattern = regexp.MustCompile(`^[a-z0-9_-]{1,32}$`)
+
+type codexAllowanceResult struct {
+	report capacity.Report
+	plan   string
+	err    error
+}
+
+func isCodexAllowanceAuth(a *coreauth.Auth) bool {
+	return a != nil && !a.Disabled && nativeQuotaProvider(a) == "" && coreauth.IsCodexQuotaAuth(a)
+}
+
+// probeCodexAllowances probes every enabled Codex credential in parallel, keyed by auth ID.
+func (h *Handler) probeCodexAllowances(ctx context.Context, auths []*coreauth.Auth) map[string]codexAllowanceResult {
+	results := map[string]codexAllowanceResult{}
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, codexAllowanceConcurrency)
+	for _, a := range auths {
+		if !isCodexAllowanceAuth(a) {
+			continue
+		}
+		wg.Add(1)
+		go func(a *coreauth.Auth) {
+			defer wg.Done()
+			select {
+			case slots <- struct{}{}:
+				defer func() { <-slots }()
+			case <-ctx.Done():
+				mu.Lock()
+				results[a.ID] = codexAllowanceResult{err: ctx.Err()}
+				mu.Unlock()
+				return
+			}
+			report, plan, err := h.fetchCodexAllowance(ctx, a)
+			mu.Lock()
+			results[a.ID] = codexAllowanceResult{report: report, plan: plan, err: err}
+			mu.Unlock()
+		}(a)
+	}
+	wg.Wait()
+	return results
+}
+
+// fetchCodexAllowance reports one bucket per Codex usage window, named by the window length,
+// and the plan type for the account and group name. Tokens and emails never leave it.
 func (h *Handler) fetchCodexAllowance(ctx context.Context, a *coreauth.Auth) (capacity.Report, string, error) {
 	h.mu.Lock()
 	transport := h.apiCallTransport(a, "")
@@ -184,15 +249,21 @@ func (h *Handler) fetchCodexAllowance(ctx context.Context, a *coreauth.Auth) (ca
 		return capacity.Report{}, "", err
 	}
 	plan := strings.ToLower(strings.TrimSpace(usage.PlanType))
-	if plan == "" {
+	if !codexPlanPattern.MatchString(plan) {
 		plan = "unknown"
 	}
 	group := capacity.Group{DisplayName: "Codex " + plan}
 	for _, w := range usage.Windows {
+		remaining := min(max(1-w.UsedPercent/100, 0), 1)
+		// The upstream block names no window, and the account cannot spend in any of them
+		// until it lifts, so no window advertises room. Each keeps its own reset.
+		if usage.LimitReached {
+			remaining = 0
+		}
 		group.Buckets = append(group.Buckets, capacity.Bucket{
 			Scope:             "account",
 			Window:            codexWindowName(w.WindowSeconds),
-			RemainingFraction: min(max(1-w.UsedPercent/100, 0), 1),
+			RemainingFraction: remaining,
 			ResetTime:         w.ResetAt.UTC().Format(time.RFC3339),
 		})
 	}

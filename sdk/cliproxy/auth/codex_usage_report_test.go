@@ -50,3 +50,43 @@ func TestParseCodexUsageReportRejectsUnusablePayloads(t *testing.T) {
 		}
 	}
 }
+
+func TestParseCodexUsageReportStrictValues(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	valid := `{"used_percent":10,"limit_window_seconds":18000,"reset_at":1800086400}`
+	for _, window := range []string{
+		`{"used_percent":null,"limit_window_seconds":18000,"reset_at":1800086400}`,
+		`{"used_percent":"lots","limit_window_seconds":18000,"reset_at":1800086400}`,
+		`{"used_percent":true,"limit_window_seconds":18000,"reset_at":1800086400}`,
+		`{"used_percent":90,"reset_at":1800086400}`,
+		`{"used_percent":90,"limit_window_seconds":0,"reset_at":1800086400}`,
+		`"weekly"`,
+	} {
+		// A malformed window fails the report even when its sibling is valid.
+		body := `{"rate_limit":{"primary_window":` + valid + `,"secondary_window":` + window + `}}`
+		if _, err := ParseCodexUsageReport([]byte(body), now); err == nil {
+			t.Fatalf("want an error for window %s", window)
+		}
+	}
+}
+
+func TestParseCodexUsageReportBlockAndPlan(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	window := `"primary_window":{"used_percent":80,"limit_window_seconds":18000,"reset_at":1800086400}`
+	for body, blocked := range map[string]bool{
+		`{"rate_limit":{"limit_reached":true,` + window + `}}`:                 true,
+		`{"rate_limit":{"allowed":false,` + window + `}}`:                      true,
+		`{"rate_limit":{"allowed":"false",` + window + `}}`:                    true,
+		`{"rate_limit":{"allowed":true,"limit_reached":false,` + window + `}}`: false,
+		`{"rate_limit":{` + window + `}}`:                                      false,
+	} {
+		report, err := ParseCodexUsageReport([]byte(body), now)
+		if err != nil || report.LimitReached != blocked {
+			t.Fatalf("%s: report=%+v err=%v, want blocked=%v", body, report, err, blocked)
+		}
+	}
+	report, err := ParseCodexUsageReport([]byte(`{"plan_type":{"secret":"x"},"rate_limit":{`+window+`}}`), now)
+	if err != nil || report.PlanType != "" {
+		t.Fatalf("non-string plan echoed: %+v %v", report, err)
+	}
+}

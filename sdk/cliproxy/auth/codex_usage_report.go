@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,9 +20,11 @@ type CodexUsageWindow struct {
 }
 
 // CodexUsageReport is the plan and the usage windows of one Codex account.
+// LimitReached is the account-level block (limit_reached, or allowed=false), which names no window.
 type CodexUsageReport struct {
-	PlanType string
-	Windows  []CodexUsageWindow
+	PlanType     string
+	LimitReached bool
+	Windows      []CodexUsageWindow
 }
 
 // IsCodexQuotaAuth reports whether a credential is served by the Codex executor.
@@ -47,8 +50,10 @@ func FetchCodexUsageReport(ctx context.Context, client *http.Client, a *Auth) (C
 	return report, err
 }
 
-// ParseCodexUsageReport reads the plan and each window that has a usage figure, a window
-// length and a reset time. Relative resets are resolved against now.
+// ParseCodexUsageReport reads the plan, the account-level block and every window. An absent
+// or null window is skipped; a window that is present but lacks a valid usage figure, length
+// or reset fails the whole report, so a malformed window never reads as spare quota.
+// Relative resets are resolved against now.
 func ParseCodexUsageReport(body []byte, now time.Time) (CodexUsageReport, error) {
 	root := gjson.ParseBytes(body)
 	if !root.IsObject() {
@@ -58,27 +63,30 @@ func ParseCodexUsageReport(body []byte, now time.Time) (CodexUsageReport, error)
 	if !rl.IsObject() {
 		return CodexUsageReport{}, fmt.Errorf("codex usage: no rate_limit object")
 	}
-	report := CodexUsageReport{PlanType: strings.TrimSpace(firstResult(root, "plan_type", "planType").String())}
+	report := CodexUsageReport{}
+	if plan := firstResult(root, "plan_type", "planType"); plan.Type == gjson.String {
+		report.PlanType = strings.TrimSpace(plan.Str)
+	}
+	report.LimitReached = !codexUsageBool(firstResult(rl, "allowed"), true) || codexUsageBool(firstResult(rl, "limit_reached", "limitReached"), false)
 	for _, w := range []gjson.Result{firstResult(rl, "primary_window", "primaryWindow"), firstResult(rl, "secondary_window", "secondaryWindow")} {
+		if !w.Exists() || w.Type == gjson.Null {
+			continue
+		}
 		if !w.IsObject() {
-			continue
+			return CodexUsageReport{}, fmt.Errorf("codex usage: window is not an object")
 		}
-		used := firstResult(w, "used_percent", "usedPercent")
-		length := firstResult(w, "limit_window_seconds", "limitWindowSeconds").Int()
-		if !used.Exists() || length <= 0 {
-			continue
+		used, okUsed := codexUsageNumber(firstResult(w, "used_percent", "usedPercent"))
+		length, okLength := codexUsageNumber(firstResult(w, "limit_window_seconds", "limitWindowSeconds"))
+		if !okUsed || !okLength || length <= 0 {
+			return CodexUsageReport{}, fmt.Errorf("codex usage: window lacks usage or length")
 		}
-		window := CodexUsageWindow{UsedPercent: used.Float(), WindowSeconds: length}
-		if math.IsNaN(window.UsedPercent) || math.IsInf(window.UsedPercent, 0) {
-			continue
-		}
-		if at := firstResult(w, "reset_at", "resetAt").Int(); at > 0 {
-			window.ResetAt = time.Unix(at, 0).UTC()
-		} else if after := firstResult(w, "reset_after_seconds", "resetAfterSeconds").Int(); after > 0 {
+		window := CodexUsageWindow{UsedPercent: used, WindowSeconds: int64(length)}
+		if at, ok := codexUsageNumber(firstResult(w, "reset_at", "resetAt")); ok && at > 0 {
+			window.ResetAt = time.Unix(int64(at), 0).UTC()
+		} else if after, ok := codexUsageNumber(firstResult(w, "reset_after_seconds", "resetAfterSeconds")); ok && after > 0 {
 			window.ResetAt = now.Add(time.Duration(after) * time.Second).UTC()
-		}
-		if window.ResetAt.IsZero() {
-			continue
+		} else {
+			return CodexUsageReport{}, fmt.Errorf("codex usage: window lacks a reset")
 		}
 		report.Windows = append(report.Windows, window)
 	}
@@ -86,4 +94,40 @@ func ParseCodexUsageReport(body []byte, now time.Time) (CodexUsageReport, error)
 		return CodexUsageReport{}, fmt.Errorf("codex usage: no usage windows")
 	}
 	return report, nil
+}
+
+// codexUsageBool reads a JSON boolean or boolean string, else the fallback.
+func codexUsageBool(v gjson.Result, fallback bool) bool {
+	switch v.Type {
+	case gjson.True:
+		return true
+	case gjson.False:
+		return false
+	case gjson.String:
+		if b, err := strconv.ParseBool(strings.TrimSpace(v.Str)); err == nil {
+			return b
+		}
+	}
+	return fallback
+}
+
+// codexUsageNumber accepts a finite JSON number or numeric string and nothing else.
+func codexUsageNumber(v gjson.Result) (float64, bool) {
+	var f float64
+	switch v.Type {
+	case gjson.Number:
+		f = v.Float()
+	case gjson.String:
+		parsed, err := strconv.ParseFloat(strings.TrimSpace(v.Str), 64)
+		if err != nil {
+			return 0, false
+		}
+		f = parsed
+	default:
+		return 0, false
+	}
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, false
+	}
+	return f, true
 }
