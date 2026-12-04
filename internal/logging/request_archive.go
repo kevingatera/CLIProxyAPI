@@ -74,7 +74,8 @@ func NewRequestArchive(cfg *config.Config, configDir, logsDir string) *RequestAr
 	}
 	a.SetConfig(cfg)
 	if a.startupErr == nil {
-		a.startupErr = a.retain()
+		// Existing archives can take minutes to scan on cold storage.
+		a.startRetention()
 	}
 	return a
 }
@@ -167,7 +168,13 @@ func (a *RequestArchive) scheduleRetention() {
 	if !due && cfg.RequestArchive.MaxAgeDays > 0 {
 		due = a.clock().UnixNano()-a.lastSweep.Load() >= int64(archiveAgeSweepInterval)
 	}
-	if !due || !a.sweeping.CompareAndSwap(false, true) {
+	if due {
+		a.startRetention()
+	}
+}
+
+func (a *RequestArchive) startRetention() {
+	if !a.sweeping.CompareAndSwap(false, true) {
 		return
 	}
 	a.sweeps.Add(1)
