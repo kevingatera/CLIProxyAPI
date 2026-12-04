@@ -21,6 +21,7 @@ func newTestArchive(t *testing.T) *RequestArchive {
 	cfg := &config.Config{RequestArchive: config.RequestArchiveConfig{Enabled: true, MaxSizeGB: 30}}
 	cfg.APIKeys = []string{"consumer-secret-123456789"}
 	archive := NewRequestArchive(cfg, "", t.TempDir())
+	t.Cleanup(archive.sweeps.Wait)
 	archive.SetSecretProvider(func() []string { return []string{"oauth-secret-987654321"} })
 	return archive
 }
@@ -203,7 +204,10 @@ func newLimitedArchive(t *testing.T, rc config.RequestArchiveConfig) *RequestArc
 	rc.Enabled = true
 	cfg := &config.Config{RequestArchive: rc}
 	cfg.APIKeys = []string{"consumer-secret-123456789"}
-	return NewRequestArchive(cfg, "", t.TempDir())
+	archive := NewRequestArchive(cfg, "", t.TempDir())
+	archive.sweeps.Wait()
+	t.Cleanup(archive.sweeps.Wait)
+	return archive
 }
 
 func TestRequestArchiveStreamingCaptureCapWritesMarker(t *testing.T) {
@@ -490,6 +494,7 @@ func TestRequestArchiveConcurrentWritesDoNotWaitForRetention(t *testing.T) {
 		}
 	}
 	a := NewRequestArchive(cfg, "", logsDir)
+	a.sweeps.Wait()
 	if got := a.totalBytes.Load(); got != existing {
 		t.Fatalf("startup total %d, want %d", got, existing)
 	}
@@ -537,6 +542,26 @@ func TestRequestArchiveConcurrentWritesDoNotWaitForRetention(t *testing.T) {
 	}
 }
 
+func TestRequestArchiveStartsRetentionWithoutWaitingForScan(t *testing.T) {
+	a := newTestArchive(t)
+	a.sweeps.Wait()
+	a.retentionMu.Lock()
+	started := make(chan struct{})
+	go func() {
+		a.startRetention()
+		close(started)
+	}()
+	select {
+	case <-started:
+		a.retentionMu.Unlock()
+	case <-time.After(5 * time.Second):
+		a.retentionMu.Unlock()
+		<-started
+		t.Fatal("starting retention blocked on the scan")
+	}
+	a.sweeps.Wait()
+}
+
 func TestRequestArchiveBackgroundRetentionPrunesOverLimit(t *testing.T) {
 	cfg := &config.Config{RequestArchive: config.RequestArchiveConfig{Enabled: true, MaxSizeGB: 1}}
 	logsDir := t.TempDir()
@@ -558,6 +583,7 @@ func TestRequestArchiveBackgroundRetentionPrunesOverLimit(t *testing.T) {
 		_ = os.Chtimes(p, ts, ts)
 	}
 	a := NewRequestArchive(cfg, "", logsDir)
+	a.sweeps.Wait()
 	if _, err := os.Stat(filepath.Join(dir, "oldest.log")); err != nil {
 		t.Fatal("startup pruned an archive under its limit")
 	}

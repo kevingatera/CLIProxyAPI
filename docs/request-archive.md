@@ -34,7 +34,8 @@ GB uses decimal bytes: 30 GB is 30,000,000,000 bytes.
 
 ## Retention
 
-Retention runs at startup and in the background, never on the request path.
+A background retention sweep starts with the server. The server accepts
+requests while that sweep runs.
 Each completed request adds its file size to a running total. When the total
 passes `max-size-gb`, one background sweep scans the directory and removes the
 oldest files until it is 5% under the limit. With `max-age-days` set, a sweep
