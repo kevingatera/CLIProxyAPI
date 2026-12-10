@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/kevingatera/model-capacity/capacity"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
@@ -98,6 +99,36 @@ func TestCollectAllowancesReportsClaudeWindows(t *testing.T) {
 	}
 	if b := buckets[2]; b.Window != "weekly_fable" || b.Scope != "model" || len(b.Models) != 1 || b.Models[0] != "claude-fable-5-2" || !closeTo(b.RemainingFraction, 0.1) {
 		t.Fatalf("Fable weekly bucket must name only Fable models: %+v", b)
+	}
+}
+
+// The collector's own Claude report is up to 15 minutes old, so it must not overwrite the
+// quota observations unified routing already holds for that credential.
+func TestObserveAllowanceSnapshotSkipsClaude(t *testing.T) {
+	cfg := &config.Config{Routing: config.RoutingConfig{UnifiedModels: config.UnifiedModels{Enabled: true, Models: []config.UnifiedModel{{ID: "allow-claude-test", Routes: []config.UnifiedModelRoute{
+		{Provider: "allow-claude-src", Source: "allow-claude-wire", Model: "allow-claude-wire", Plan: "included"},
+	}}}}}}
+	manager := coreauth.NewManager(nil, nil, nil)
+	manager.SetConfig(cfg)
+	a := &coreauth.Auth{ID: "allow-claude", Provider: "allow-claude-src", Status: coreauth.StatusActive}
+	if _, err := manager.Register(context.Background(), a); err != nil {
+		t.Fatal(err)
+	}
+	registry.GetGlobalRegistry().RegisterClient(a.ID, a.Provider, []*registry.ModelInfo{{ID: "allow-claude-wire"}, {ID: "cliproxy/allow-claude-test"}})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(a.ID) })
+
+	now := time.Now()
+	report := capacity.Report{Groups: []capacity.Group{{DisplayName: "Claude", Buckets: []capacity.Bucket{{Scope: "account", Window: "fiveHour", RemainingFraction: 0.5, ResetTime: now.Add(time.Hour).Format(time.RFC3339)}}}}}
+	snapshot := capacity.Snapshot{Version: capacity.Version, GeneratedAt: now, ExpiresAt: now.Add(10 * time.Minute)}
+	for _, listed := range manager.List() {
+		listed.EnsureIndex()
+		snapshot.Accounts = append(snapshot.Accounts, capacity.Account{ID: listed.Index, CredentialIndexes: []string{listed.Index}, Provider: "claude", Status: "ok", ObservedAt: now, ExpiresAt: now.Add(10 * time.Minute), Source: claudeAllowanceSource, AdapterVersion: "1", Report: report})
+	}
+	observeAllowanceSnapshot(manager, snapshot, now)
+	for _, route := range manager.UnifiedRoutes("cliproxy/allow-claude-test", now) {
+		if route.QuotaKnown {
+			t.Fatalf("route took the collector's Claude report: %+v", route)
+		}
 	}
 }
 
