@@ -149,7 +149,7 @@ func TestClaudeExecutorPrepareRequestAuthStoresPlanFromProfile(t *testing.T) {
 
 func TestSyncClaudePlanMetadataClearsFieldsTheProfileOmits(t *testing.T) {
 	auth := &cliproxyauth.Auth{Metadata: map[string]any{"organization_type": "claude_max", "rate_limit_tier": "default_claude_max_5x"}}
-	syncClaudePlanMetadata(auth, "claude_pro", "")
+	syncClaudePlanMetadata(auth, "claude_pro", "", true)
 	if got := claudeauth.ReadMetadataString(&auth.Metadata, "organization_type"); got != "claude_pro" {
 		t.Fatalf("organization_type = %q, want claude_pro", got)
 	}

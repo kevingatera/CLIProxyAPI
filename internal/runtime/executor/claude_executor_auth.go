@@ -18,6 +18,7 @@ const (
 )
 
 type claudeOAuthProfileFetcher func(context.Context, *cliproxyauth.Auth, string) (*claudeauth.OAuthProfile, error)
+type claudeOAuthTokenRefresher func(context.Context, *cliproxyauth.Auth, string) (*claudeauth.ClaudeTokenData, error)
 
 func (e *ClaudeExecutor) ShouldPrepareRequestAuth(auth *cliproxyauth.Auth) bool {
 	apiKey, _ := claudeCreds(auth)
@@ -126,21 +127,51 @@ func (e *ClaudeExecutor) PrepareRequestAuth(ctx context.Context, auth *cliproxya
 	claudeauth.StoreMetadataString(&auth.Metadata, "email", profile.Account.Email)
 	claudeauth.StoreMetadataString(&auth.Metadata, "organization_uuid", profile.Organization.UUID)
 	claudeauth.StoreMetadataString(&auth.Metadata, "organization_name", profile.Organization.Name)
-	syncClaudePlanMetadata(auth, profile.Organization.OrganizationType, profile.Organization.RateLimitTier)
+	syncClaudePlanMetadata(auth, profile.Organization.OrganizationType, profile.Organization.RateLimitTier, true)
 	claudeauth.StoreMetadataString(&auth.Metadata, claudeAccountProfileCheckedAtKey, time.Now().UTC().Format(time.RFC3339))
 	return auth, nil
 }
 
-// syncClaudePlanMetadata records the plan a successful profile lookup named. A lookup is
-// authoritative, so a field it omits is removed rather than left to mix with the other one.
-func syncClaudePlanMetadata(auth *cliproxyauth.Auth, organizationType, rateLimitTier string) {
+// syncClaudePlanMetadata records the plan in the auth's metadata and in its token storage, which
+// is serialized over the metadata when the credential is saved and would otherwise write the old
+// plan back.
+//
+// A successful profile lookup is authoritative: a field it omits is removed rather than left to
+// mix with the other one. Without a profile, the token response's fields only fill in what they
+// name, and a changed organization type drops a tier that belonged to the old one.
+func syncClaudePlanMetadata(auth *cliproxyauth.Auth, organizationType, rateLimitTier string, authoritative bool) {
+	organizationType, rateLimitTier = strings.TrimSpace(organizationType), strings.TrimSpace(rateLimitTier)
+	if !authoritative {
+		previousType := claudeauth.ReadMetadataString(&auth.Metadata, "organization_type")
+		if rateLimitTier == "" {
+			if organizationType == "" || organizationType == previousType {
+				rateLimitTier = claudeauth.ReadMetadataString(&auth.Metadata, "rate_limit_tier")
+			}
+		}
+		if organizationType == "" {
+			organizationType = previousType
+		}
+	}
 	for key, value := range map[string]string{"organization_type": organizationType, "rate_limit_tier": rateLimitTier} {
-		if value = strings.TrimSpace(value); value != "" {
+		if value != "" {
 			claudeauth.StoreMetadataString(&auth.Metadata, key, value)
 		} else {
 			claudeauth.DeleteMetadataKey(&auth.Metadata, key)
 		}
 	}
+	// The storage may be shared with a copy of the auth another goroutine is saving.
+	if storage, ok := auth.Storage.(*claudeauth.ClaudeTokenStorage); ok && storage != nil {
+		cloned := *storage
+		cloned.OrganizationType, cloned.RateLimitTier = organizationType, rateLimitTier
+		auth.Storage = &cloned
+	}
+}
+
+func (e *ClaudeExecutor) refreshClaudeTokens(ctx context.Context, auth *cliproxyauth.Auth, refreshToken string) (*claudeauth.ClaudeTokenData, error) {
+	if e.oauthTokenRefresher != nil {
+		return e.oauthTokenRefresher(ctx, auth, refreshToken)
+	}
+	return claudeauth.NewClaudeAuthWithProxyURL(e.cfg, auth.ProxyURL).RefreshTokensWithRetry(ctx, refreshToken, 3)
 }
 
 func (e *ClaudeExecutor) fetchClaudeOAuthProfile(ctx context.Context, auth *cliproxyauth.Auth, apiKey string) (*claudeauth.OAuthProfile, error) {
@@ -174,8 +205,7 @@ func (e *ClaudeExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (
 	if refreshToken == "" {
 		return auth, nil
 	}
-	svc := claudeauth.NewClaudeAuthWithProxyURL(e.cfg, auth.ProxyURL)
-	td, err := svc.RefreshTokensWithRetry(ctx, refreshToken, 3)
+	td, err := e.refreshClaudeTokens(ctx, auth, refreshToken)
 	if err != nil {
 		return nil, err
 	}
@@ -188,9 +218,7 @@ func (e *ClaudeExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (
 	claudeauth.StoreMetadataString(&auth.Metadata, "account_uuid", td.AccountUUID)
 	claudeauth.StoreMetadataString(&auth.Metadata, "organization_uuid", td.OrganizationUUID)
 	claudeauth.StoreMetadataString(&auth.Metadata, "organization_name", td.OrganizationName)
-	if td.ProfileResolved {
-		syncClaudePlanMetadata(auth, td.OrganizationType, td.RateLimitTier)
-	}
+	syncClaudePlanMetadata(auth, td.OrganizationType, td.RateLimitTier, td.ProfileResolved)
 	claudeauth.StoreMetadataValue(&auth.Metadata, "expired", td.Expire)
 	claudeauth.StoreMetadataValue(&auth.Metadata, "type", "claude")
 	claudeauth.StoreMetadataValue(&auth.Metadata, "last_refresh", time.Now().Format(time.RFC3339))
