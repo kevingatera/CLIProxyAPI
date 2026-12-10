@@ -87,19 +87,32 @@ func TestCollectAllowancesReportsClaudeWindows(t *testing.T) {
 	if !live.ObservedAt.Equal(observed) || !live.ExpiresAt.Equal(observed.Add(15*time.Minute)) {
 		t.Fatalf("lifetime must follow the signal time: observed %v expires %v", live.ObservedAt, live.ExpiresAt)
 	}
-	buckets := live.Report.Groups[0].Buckets
+	buckets := bucketsByWindow(t, live.Report.Groups[0].Buckets)
 	if len(buckets) != 3 {
 		t.Fatalf("buckets: %+v", buckets)
 	}
-	if b := buckets[0]; b.Window != "fiveHour" || b.Scope != "account" || !closeTo(b.RemainingFraction, 0.7) || b.ResetTime != reset5h.Format(time.RFC3339) {
+	if b := buckets["fiveHour"]; b.Scope != "account" || !closeTo(b.RemainingFraction, 0.7) || b.ResetTime != reset5h.Format(time.RFC3339) {
 		t.Fatalf("5h bucket: %+v", b)
 	}
-	if b := buckets[1]; b.Window != "weekly" || b.Scope != "account" || !closeTo(b.RemainingFraction, 0.9) || b.ResetTime != resetWeek.Format(time.RFC3339) {
+	if b := buckets["weekly"]; b.Scope != "account" || !closeTo(b.RemainingFraction, 0.9) || b.ResetTime != resetWeek.Format(time.RFC3339) {
 		t.Fatalf("weekly bucket: %+v", b)
 	}
-	if b := buckets[2]; b.Window != "weekly_fable" || b.Scope != "model" || len(b.Models) != 1 || b.Models[0] != "claude-fable-5-2" || !closeTo(b.RemainingFraction, 0.1) {
+	if b := buckets["weekly_fable"]; b.Scope != "model" || len(b.Models) != 1 || b.Models[0] != "claude-fable-5-2" || !closeTo(b.RemainingFraction, 0.1) {
 		t.Fatalf("Fable weekly bucket must name only Fable models: %+v", b)
 	}
+}
+
+// bucketsByWindow indexes buckets by window name, so a test does not depend on their order.
+func bucketsByWindow(t *testing.T, buckets []capacity.Bucket) map[string]capacity.Bucket {
+	t.Helper()
+	byWindow := map[string]capacity.Bucket{}
+	for _, b := range buckets {
+		if _, dup := byWindow[b.Window]; dup {
+			t.Fatalf("window %q reported twice: %+v", b.Window, buckets)
+		}
+		byWindow[b.Window] = b
+	}
+	return byWindow
 }
 
 // The collector's own Claude report is up to 15 minutes old, so it must not overwrite the
@@ -144,7 +157,8 @@ func TestCollectAllowancesClaudeRejectedWindowIsEmpty(t *testing.T) {
 	if len(snapshot.Accounts) != 1 || snapshot.Accounts[0].Status != "ok" {
 		t.Fatalf("accounts: %+v", snapshot.Accounts)
 	}
-	if b := snapshot.Accounts[0].Report.Groups[0].Buckets; len(b) != 1 || b[0].Window != "fiveHour" || b[0].RemainingFraction != 0 {
+	b := bucketsByWindow(t, snapshot.Accounts[0].Report.Groups[0].Buckets)
+	if fiveHour, ok := b["fiveHour"]; len(b) != 1 || !ok || fiveHour.RemainingFraction != 0 {
 		t.Fatalf("rejected window advertises room: %+v", b)
 	}
 }

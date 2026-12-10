@@ -98,8 +98,9 @@ is exchanged for the Muse Code inference key.
 
 `routing.allowances` can configure `collector-key`, `service-url` and
 `service-key`. Use distinct random tokens of at least 32 characters. The
-collector key grants only `GET /capacity/v1/collect`; it grants no management or
-inference access. Its reports contain opaque credential indexes, provider
+collector key grants only the two read-only capacity endpoints,
+`GET /capacity/v1/collect` and `GET /capacity/v1/models`; it grants no management
+or inference access. Its reports contain opaque credential indexes, provider
 provenance, account or model scope and observation expiry. Shared protocol
 credentials are grouped into one allowance account.
 

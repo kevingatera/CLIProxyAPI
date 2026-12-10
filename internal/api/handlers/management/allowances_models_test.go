@@ -114,10 +114,29 @@ func TestModelCapacityPoolsPlusAndProliteByWeight(t *testing.T) {
 	if m.BindingFraction == nil || !closeTo(*m.BindingFraction, 0.8) {
 		t.Fatalf("binding fraction should be that of the largest contributor: %+v", m)
 	}
-	for _, secret := range []string{"synthetic-access-token", "synthetic-account-id", "person@example.com"} {
+	assertNoLeak(t, body)
+}
+
+// assertNoLeak fails when a response carries any identity the test credentials hold: tokens, the
+// account and organization identifiers, the organization name, the email and the file name.
+func assertNoLeak(t *testing.T, body string) {
+	t.Helper()
+	for _, secret := range []string{"synthetic-access-token", "synthetic-account-id", "person@example.com", "synthetic-account-uuid", "synthetic-org-uuid", "Synthetic Org"} {
 		if strings.Contains(body, secret) {
-			t.Fatalf("model capacity leaked %q", secret)
+			t.Fatalf("response leaked %q", secret)
 		}
+	}
+}
+
+// The models endpoint names credentials by neither identifier nor file name, whichever provider.
+func TestModelCapacityDoesNotLeakClaudeIdentity(t *testing.T) {
+	manager := coreauth.NewManager(nil, nil, nil)
+	signals := claudeSignals(map[string]claudeTestWindow{"5h": {0.5, time.Now().Add(3 * time.Hour)}})
+	registerClaudeAuth(t, manager, "claude-person-example-com.json", false, time.Now(), signals, "cap-test-leak")
+	_, body := getModels(t, newModelsHandler(manager, nil))
+	assertNoLeak(t, body)
+	if strings.Contains(body, "claude-person-example-com") {
+		t.Fatalf("response leaked the credential file name: %s", body)
 	}
 }
 
