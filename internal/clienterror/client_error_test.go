@@ -359,6 +359,49 @@ func TestIsRequestFault(t *testing.T) {
 	}
 }
 
+func TestIsCreditBalanceTooLowCommandCode(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want bool
+	}{
+		{
+			name: "credit exhaustion",
+			body: `{"error":{"message":"You have insufficient credits to make this request. Please purchase more credits to continue using the service.","type":"rate_limit_error","code":"insufficient_quota"}}`,
+			want: true,
+		},
+		{
+			name: "credit message without code",
+			body: `{"error":{"message":"You have insufficient credits to make this request."}}`,
+			want: true,
+		},
+		{
+			name: "ordinary rate limit",
+			body: `{"error":{"message":"Too many requests. Try again later.","type":"rate_limit_error","code":"rate_limit_exceeded"}}`,
+		},
+		{
+			name: "OpenAI quota code",
+			body: `{"error":{"message":"You exceeded your current quota, please check your plan and billing details.","type":"insufficient_quota","code":"insufficient_quota"}}`,
+		},
+		{
+			name: "non-JSON body",
+			body: "You have insufficient credits to make this request.",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := statusError{status: http.StatusTooManyRequests, body: tc.body}
+			if got := IsCreditBalanceTooLow(0, err); got != tc.want {
+				t.Fatalf("IsCreditBalanceTooLow() = %t, want %t", got, tc.want)
+			}
+			if IsRequestFault(0, err) {
+				t.Fatal("HTTP 429 must remain eligible for credential rotation")
+			}
+		})
+	}
+}
+
 func TestIsClientCancellation(t *testing.T) {
 	tests := []struct {
 		name   string
