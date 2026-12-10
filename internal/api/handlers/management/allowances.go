@@ -102,7 +102,7 @@ func (h *Handler) runAllowanceFlight(parent context.Context, flight *allowanceFl
 type allowanceJob struct {
 	index int
 	auth  *coreauth.Auth
-	kind  string // "codex", "native" or "plugin"
+	kind  string // "codex", "claude", "native" or "plugin"
 }
 
 type allowanceResult struct {
@@ -110,6 +110,8 @@ type allowanceResult struct {
 	plan    string
 	handled bool
 	err     error
+	// observedAt is when the report was measured, for reports that were not fetched just now.
+	observedAt time.Time
 }
 
 // collectAllowanceSnapshot asks every enabled credential's provider for its allowance. Accounts
@@ -143,6 +145,10 @@ func (h *Handler) collectAllowanceSnapshot(ctx context.Context) *capacity.Snapsh
 			job.kind = "codex"
 			account.Provider = "codex"
 			account.Source = codexAllowanceSource
+		case isClaudeAllowanceAuth(a):
+			job.kind = "claude"
+			account.Provider = "claude"
+			account.Source = claudeAllowanceSource
 		case provider != "":
 			job.kind = "native"
 			account.Provider = provider
@@ -222,6 +228,10 @@ func (h *Handler) collectAllowanceSnapshot(ctx context.Context) *capacity.Snapsh
 			if result.plan != "" {
 				account.Plan = result.plan
 			}
+			if !result.observedAt.IsZero() {
+				account.ObservedAt = result.observedAt
+				account.ExpiresAt = result.observedAt.Add(claudeAllowanceTTL)
+			}
 		}
 		kept = append(kept, validAllowanceAccount(account, snapshot, now))
 	}
@@ -235,6 +245,9 @@ func (h *Handler) probeAllowance(ctx context.Context, host *pluginhost.Host, job
 	if job.kind == "codex" {
 		report, plan, err := h.fetchCodexAllowance(ctx, a)
 		return allowanceResult{report: report, plan: plan, handled: true, err: err}
+	}
+	if job.kind == "claude" {
+		return h.claudeAllowance(a)
 	}
 	var report pluginapi.QuotaFetchResponse
 	var err error
@@ -314,9 +327,9 @@ func observeAllowanceSnapshot(manager *coreauth.Manager, snapshot capacity.Snaps
 			continue
 		}
 		for _, index := range account.CredentialIndexes {
-			// Codex routing keeps its own live usage observations; this collector's Codex
-			// report, up to ten minutes old, must not replace them.
-			if a := byIndex[index]; a != nil && account.Source != codexAllowanceSource {
+			// Codex and Claude routing keep their own live observations; this collector's
+			// own reports, minutes old by the time they come back, must not replace them.
+			if a := byIndex[index]; a != nil && account.Source != codexAllowanceSource && account.Source != claudeAllowanceSource {
 				manager.ObserveUnifiedQuotaUntil(a.ID, report, account.ObservedAt, expires)
 			}
 		}

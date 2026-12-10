@@ -34,7 +34,7 @@ func collectAllowancesForTest(t *testing.T, manager *coreauth.Manager) capacity.
 	if w.Code != http.StatusOK {
 		t.Fatalf("status %d", w.Code)
 	}
-	for _, secret := range []string{"synthetic-access-token", "synthetic-account-id", "person@example.com"} {
+	for _, secret := range []string{"synthetic-access-token", "synthetic-account-id", "person@example.com", "synthetic-account-uuid", "synthetic-org-uuid", "Synthetic Org"} {
 		if strings.Contains(w.Body.String(), secret) {
 			t.Fatalf("collector output leaked %q", secret)
 		}
