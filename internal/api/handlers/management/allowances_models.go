@@ -60,6 +60,9 @@ func (h *Handler) CollectModelCapacity(c *gin.Context) {
 type modelCandidate struct {
 	provider string
 	account  *capacity.Account // nil when the snapshot has no entry for the credential
+	// closed holds the windows the upstream rejected and that have not reset, read from the live
+	// auth: the cached snapshot can be minutes older than the 429 that closed them.
+	closed []closedWindow
 }
 
 // modelCapacityReport derives the per-model pools from the model registry (the enabled auths that
@@ -88,7 +91,11 @@ func (h *Handler) modelCapacityReport(snapshot *capacity.Snapshot, now time.Time
 			// Credentials sharing one account count once.
 			candidate.provider, key = candidate.account.Provider, candidate.account.ID
 		}
-		for _, info := range registry.GetGlobalRegistry().GetModelsForClient(a.ID) {
+		infos := registry.GetGlobalRegistry().GetModelsForClient(a.ID)
+		if isClaudeAllowanceAuth(a) {
+			candidate.closed = claudeClosedWindows(a, modelIDs(infos), now)
+		}
+		for _, info := range infos {
 			if candidates[info.ID] == nil {
 				candidates[info.ID] = map[string]modelCandidate{}
 			}
@@ -128,7 +135,7 @@ func poolCapacity(model string, candidates map[string]modelCandidate, weights ma
 		if candidate.account == nil || candidate.account.Status != "ok" {
 			continue
 		}
-		binding, found := accountBinding(candidate.account, model, now)
+		binding, found := accountBinding(candidate.account, candidate.closed, model, now)
 		if !found {
 			continue
 		}
@@ -185,7 +192,9 @@ type windowBinding struct {
 
 // accountBinding returns the lowest effective fraction across the account's windows that apply to
 // the model: every account-scoped window, and a model-scoped window only for the models it names.
-func accountBinding(account *capacity.Account, model string, now time.Time) (windowBinding, bool) {
+// A closed window (rejected, not yet reset) is empty: it earns no recovery credit, whatever the
+// cached buckets say.
+func accountBinding(account *capacity.Account, closed []closedWindow, model string, now time.Time) (windowBinding, bool) {
 	var binding windowBinding
 	found := false
 	for _, group := range account.Report.Groups {
@@ -201,6 +210,12 @@ func accountBinding(account *capacity.Account, model string, now time.Time) (win
 			if !found || fraction < binding.fraction {
 				binding, found = windowBinding{window: bucket.Window, fraction: fraction, reset: reset}, true
 			}
+		}
+	}
+	for _, window := range closed {
+		if window.appliesTo(model) && (!found || binding.fraction > 0) {
+			until := window.until
+			binding, found = windowBinding{window: window.name, reset: &until}, true
 		}
 	}
 	return binding, found

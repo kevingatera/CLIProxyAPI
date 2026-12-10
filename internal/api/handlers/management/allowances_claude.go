@@ -76,50 +76,83 @@ func claudeModelFamily(suffix string) string {
 	return suffix
 }
 
-// claudeAllowanceReport turns one credential's received headers into allowance buckets with
-// remainingFraction = 1 - utilization. A window the upstream rejected is empty whatever its
-// utilization says. A per-model weekly window names the credential's registered models of that
-// family, and is dropped when it has none, since it could not be scoped.
-func claudeAllowanceReport(signals map[string]string, models []string) (capacity.Report, error) {
+// claudeWindow is one unified window as a single response described it.
+type claudeWindow struct {
+	name      string     // snapshot window name: fiveHour, weekly or weekly_<family>
+	family    string     // model family a per-model window caps; empty for account windows
+	remaining float64    // 1 - utilization; 0 when rejected
+	reset     *time.Time // from the -reset header
+	// rejected is the upstream refusing requests on this window, which is different from a
+	// window whose allowance is used up: a rejected window stays closed until its reset passes.
+	rejected bool
+}
+
+// claudeWindows reads the windows one response's headers carry, ordered by name. A window the
+// upstream rejected is empty whatever its utilization says.
+func claudeWindows(signals map[string]string) []claudeWindow {
 	fields := claudeWindowFieldsOf(signals)
 	names := make([]string, 0, len(fields))
 	for name := range fields {
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	group := capacity.Group{DisplayName: "Claude"}
+	var windows []claudeWindow
 	for _, name := range names {
 		w := fields[name]
-		remaining := 0.0
-		if w.status != "rejected" {
+		window := claudeWindow{rejected: w.status == "rejected"}
+		if !window.rejected {
 			utilization, err := strconv.ParseFloat(strings.TrimSpace(w.utilization), 64)
 			if err != nil || math.IsNaN(utilization) || math.IsInf(utilization, 0) {
 				continue
 			}
-			remaining = min(max(1-utilization, 0), 1)
+			window.remaining = min(max(1-utilization, 0), 1)
 		}
-		bucket := capacity.Bucket{Scope: "account", RemainingFraction: remaining}
 		switch family, perModel := strings.CutPrefix(name, "7d_"); {
 		case name == "5h":
-			bucket.Window = "fiveHour"
+			window.name = "fiveHour"
 		case name == "7d":
-			bucket.Window = "weekly"
+			window.name = "weekly"
 		case perModel:
-			family = claudeModelFamily(family)
-			bucket.Scope, bucket.Window = "model", "weekly_"+family
-			for _, model := range models {
-				if strings.Contains(strings.ToLower(model), family) {
-					bucket.Models = append(bucket.Models, model)
-				}
-			}
-			if len(bucket.Models) == 0 {
-				continue
-			}
+			window.family = claudeModelFamily(family)
+			window.name = "weekly_" + window.family
 		default:
 			continue
 		}
 		if seconds, err := strconv.ParseFloat(strings.TrimSpace(w.reset), 64); err == nil && seconds > 0 {
-			bucket.ResetTime = time.Unix(int64(seconds), 0).UTC().Format(time.RFC3339)
+			reset := time.Unix(int64(seconds), 0).UTC()
+			window.reset = &reset
+		}
+		windows = append(windows, window)
+	}
+	return windows
+}
+
+// claudeFamilyModels picks the registered models a per-model weekly window caps.
+func claudeFamilyModels(models []string, family string) []string {
+	var named []string
+	for _, model := range models {
+		if strings.Contains(strings.ToLower(model), family) {
+			named = append(named, model)
+		}
+	}
+	return named
+}
+
+// claudeAllowanceReport turns one credential's received headers into allowance buckets. A
+// per-model weekly window names the credential's registered models of that family, and is
+// dropped when it has none, since it could not be scoped.
+func claudeAllowanceReport(signals map[string]string, models []string) (capacity.Report, error) {
+	group := capacity.Group{DisplayName: "Claude"}
+	for _, window := range claudeWindows(signals) {
+		bucket := capacity.Bucket{Scope: "account", Window: window.name, RemainingFraction: window.remaining}
+		if window.family != "" {
+			bucket.Scope, bucket.Models = "model", claudeFamilyModels(models, window.family)
+			if len(bucket.Models) == 0 {
+				continue
+			}
+		}
+		if window.reset != nil {
+			bucket.ResetTime = window.reset.Format(time.RFC3339)
 		}
 		group.Buckets = append(group.Buckets, bucket)
 	}
@@ -127,6 +160,73 @@ func claudeAllowanceReport(signals map[string]string, models []string) (capacity
 		return capacity.Report{}, errNoClaudeSignals
 	}
 	return capacity.Report{Groups: []capacity.Group{group}}, nil
+}
+
+// closedWindow is a window the upstream rejected and that has not reset yet.
+type closedWindow struct {
+	name   string
+	models []string // nil: the window caps every model
+	until  time.Time
+}
+
+func (c closedWindow) appliesTo(model string) bool {
+	return c.models == nil || slices.ContainsFunc(c.models, func(m string) bool { return strings.EqualFold(m, model) })
+}
+
+// claudeClosedWindows lists the windows the credential's responses still report as rejected.
+// A response replaces the credential's header snapshot, and a healthy Opus response carries no
+// Fable window, so the rejection a Fable 429 left would vanish. The per-model observations the
+// manager already keeps hold it: each window is decided by the newest observation that carries
+// it, and that observation is read live because the cached snapshot can be minutes old.
+func claudeClosedWindows(a *coreauth.Auth, models []string, now time.Time) []closedWindow {
+	type observation struct {
+		window  claudeWindow
+		signals map[string]string
+		at      time.Time
+	}
+	newest := map[string]observation{}
+	observe := func(quota coreauth.QuotaState) {
+		if len(quota.Signals) == 0 || quota.ObservedAt.IsZero() {
+			return
+		}
+		for _, window := range claudeWindows(quota.Signals) {
+			if current, ok := newest[window.name]; !ok || quota.ObservedAt.After(current.at) {
+				newest[window.name] = observation{window, quota.Signals, quota.ObservedAt}
+			}
+		}
+	}
+	observe(a.Quota)
+	for _, state := range a.ModelStates {
+		if state != nil {
+			observe(state.Quota)
+		}
+	}
+
+	var closed []closedWindow
+	for _, o := range newest {
+		if !o.window.rejected {
+			continue
+		}
+		// Its own reset, else the Retry-After of the response, else the life of the signal.
+		until := o.at.Add(claudeAllowanceTTL)
+		if o.window.reset != nil {
+			until = *o.window.reset
+		} else if seconds, err := strconv.ParseFloat(strings.TrimSpace(o.signals["Retry-After"]), 64); err == nil && seconds > 0 {
+			until = o.at.Add(time.Duration(seconds * float64(time.Second)))
+		}
+		if !until.After(now) {
+			continue
+		}
+		window := closedWindow{name: o.window.name, until: until}
+		if o.window.family != "" {
+			if window.models = claudeFamilyModels(models, o.window.family); len(window.models) == 0 {
+				continue
+			}
+		}
+		closed = append(closed, window)
+	}
+	sort.Slice(closed, func(i, j int) bool { return closed[i].name < closed[j].name })
+	return closed
 }
 
 // unknownPlan is the plan of an account whose plan is not named anywhere. It is never guessed.
