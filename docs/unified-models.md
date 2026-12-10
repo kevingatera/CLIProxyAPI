@@ -125,7 +125,10 @@ enabled accounts of the account's scarcest window times its plan weight
 and which are guesses). The spent share of a window counts as recovered in
 proportion to how close its reset is: nothing when the reset is an hour or more
 away, everything at the reset. effective = remaining + (1 - remaining) x
-max(0, 1 - reset_in / 1h). A model with no usable
+max(0, 1 - reset_in / 1h). A window the upstream rejected (a 429) is empty with no
+recovery credit until its reset has passed, and it stays empty even after a healthy
+response for another model; only a newer response that carries that window
+replaces it. A model with no usable
 signal reports `none` and zero units, which is not the same as an empty pool.
 
 Keep these private keys in runtime configuration only. They are excluded from
