@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/kevingatera/model-capacity/capacity"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
@@ -134,29 +135,29 @@ const unknownPlan = "unknown"
 // claudePlanPattern bounds an operator-supplied plan name before it reaches the snapshot.
 var claudePlanPattern = regexp.MustCompile(`^[a-z0-9 _-]{1,32}$`)
 
-// claudePlan names the credential's plan in weight-table terms. A config override wins; the
+// claudePlan names the credential's plan the way the snapshot names Codex plans: the bare tier
+// (pro, max, ultra), which the weight table keys as "claude <plan>". A config override wins; the
 // OAuth profile's rate-limit tier comes next, then its organization type. Only values seen in
 // profile responses are named, and anything else stays unknown.
 func claudePlan(a *coreauth.Auth, overrides map[string]string) string {
 	for _, key := range []string{a.ID, a.FileName} {
-		if plan := strings.Join(strings.Fields(strings.ToLower(overrides[key])), " "); claudePlanPattern.MatchString(plan) {
+		if plan := config.NormalizePlanName(overrides[key]); claudePlanPattern.MatchString(plan) {
 			return plan
 		}
 	}
-	tier := strings.ToLower(strings.TrimSpace(metadataString(a, "rate_limit_tier")))
-	switch tier {
+	switch strings.ToLower(strings.TrimSpace(metadataString(a, "rate_limit_tier"))) {
 	case "default_claude_pro":
-		return "claude pro"
+		return "pro"
 	case "default_claude_max_5x":
-		return "claude max"
+		return "max"
 	case "default_claude_max_20x":
-		return "claude ultra"
+		return "ultra"
 	}
 	switch strings.ToLower(strings.TrimSpace(metadataString(a, "organization_type"))) {
 	case "claude_pro":
-		return "claude pro"
+		return "pro"
 	case "claude_max":
-		return "claude max"
+		return "max"
 	}
 	return unknownPlan
 }

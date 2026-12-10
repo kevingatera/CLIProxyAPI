@@ -109,6 +109,24 @@ preserving the original observation time. If the service is unreachable or
 expired, native quota refresh remains available. No network calls occur during
 request selection. Missing provider adapters remain unknown.
 
+Claude credentials appear in the snapshot from the rate-limit headers their last
+response carried, with no upstream call. Each entry ages from the time of that
+response and expires after 15 minutes, so an idle Claude credential reports no
+allowance. A per-model weekly window (`7d_*`, Fable's is `7d_oi`) is scoped to the
+credential's registered models of that family.
+
+`GET /capacity/v1/models` uses the same collector key and the same five-minute
+snapshot cache and returns, for every model any enabled credential can serve, a
+`pool`, `units`, the binding window and fraction, `reset_at`, `observed_at` and
+`signal` (`ok`, `none` or `stale`). Units are Claude Pro accounts: the sum over
+enabled accounts of the account's scarcest window times its plan weight
+(`routing.allowances.plan-weights`; see `config.example.yaml` for the defaults
+and which are guesses). The spent share of a window counts as recovered in
+proportion to how close its reset is: nothing when the reset is an hour or more
+away, everything at the reset. effective = remaining + (1 - remaining) x
+max(0, 1 - reset_in / 1h). A model with no usable
+signal reports `none` and zero units, which is not the same as an empty pool.
+
 Keep these private keys in runtime configuration only. They are excluded from
 the general JSON configuration response. The public provider-plan-catalog is a
 separate static program with no account connector or private runtime secrets.

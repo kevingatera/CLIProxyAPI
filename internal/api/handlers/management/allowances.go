@@ -22,31 +22,39 @@ import (
 
 // CollectAllowances grants only read access to normalized, opaque account balances.
 func (h *Handler) CollectAllowances(c *gin.Context) {
+	if snapshot := h.collectorSnapshot(c); snapshot != nil {
+		c.JSON(http.StatusOK, snapshot)
+	}
+}
+
+// collectorSnapshot answers the collector-key checks shared by every capacity endpoint and returns
+// the cached or freshly collected snapshot. It returns nil once it has written the error response.
+func (h *Handler) collectorSnapshot(c *gin.Context) *capacity.Snapshot {
 	c.Header("Cache-Control", "no-store")
 	h.mu.Lock()
 	key := h.cfg.Routing.Allowances.CollectorKey
 	h.mu.Unlock()
 	if len(key) < 32 {
 		c.Status(http.StatusNotFound)
-		return
+		return nil
 	}
 	header := c.GetHeader("Authorization")
 	want := sha256.Sum256([]byte(key))
 	got := sha256.Sum256([]byte(strings.TrimPrefix(header, "Bearer ")))
 	if !strings.HasPrefix(header, "Bearer ") || subtle.ConstantTimeCompare(want[:], got[:]) != 1 {
 		c.Status(http.StatusUnauthorized)
-		return
+		return nil
 	}
 	if h.authManager == nil {
 		c.Status(http.StatusServiceUnavailable)
-		return
+		return nil
 	}
 	snapshot, err := h.allowanceSnapshotFor(c.Request.Context())
 	if err != nil {
 		c.Status(http.StatusServiceUnavailable)
-		return
+		return nil
 	}
-	c.JSON(http.StatusOK, snapshot)
+	return snapshot
 }
 
 // allowanceFlight is one collection shared by every caller that misses the cache meanwhile.
