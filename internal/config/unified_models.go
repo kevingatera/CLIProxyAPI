@@ -25,7 +25,7 @@ type UnifiedModelRoute struct {
 	// Source is the already registered model ID, including its provider prefix.
 	Source string `yaml:"source" json:"source"`
 	Model  string `yaml:"model" json:"model"`
-	// Plan is included or metered. It describes the operator's plan, not model identity.
+	// Plan describes how the operator pays for requests to the route.
 	Plan string `yaml:"plan" json:"plan"`
 }
 
@@ -75,8 +75,10 @@ func (u UnifiedModels) Validate() error {
 			if route.SubscriptionOnly && route.AuthKind != "oauth" {
 				return fmt.Errorf("unified model %s subscription-only requires auth-kind oauth", model.ID)
 			}
-			if route.Plan != "included" && route.Plan != "metered" {
-				return fmt.Errorf("unified model %s plan must be included or metered", model.ID)
+			switch route.Plan {
+			case "included", "metered", "free":
+			default:
+				return fmt.Errorf("unified model %s plan must be included, metered or free", model.ID)
 			}
 		}
 	}

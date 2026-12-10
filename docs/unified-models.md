@@ -29,6 +29,10 @@ upstream wire ID. Do not map different versions, high-speed variants or preview
 models to one canonical ID. Provider model catalogs demonstrate advertised
 identity; a live generation request is still necessary to prove access.
 
+Set `plan: free` for a route the provider serves at no charge regardless of
+account allowance. Use `included` for subscription allowance and `metered` for
+usage-based billing.
+
 The default public ID is `cliproxy/deepseek-v4.1-flash`. `bare-names: true`
 changes discovery to `deepseek-v4.1-flash`. This changes canonical IDs, so update
 clients using them. Existing provider-specific IDs remain usable. Enable
@@ -40,13 +44,15 @@ creates a private timestamped backup, and preserves the rest of the document.
 
 1. Require an enabled credential, an executor, the registered source model and no
    active model/credential cooldown.
-2. Exclude fresh provider-reported exhausted windows and exhausted credit balances.
-3. Prefer an included plan unless a known binding window has less than 5% remaining.
+2. Exclude routes with fresh provider reports of exhausted windows or credit
+   balances. Free routes are exempt from this check and still show reported
+   quota in the management API. Upstream failures still trigger cooldowns.
+3. Prefer free and included plans. An included plan loses this preference when
+   a known binding window has less than 5% remaining.
    Missing quota does not force a subscription request onto a metered relay.
 4. Within that plan preference, a higher route `priority` takes precedence.
-   Use it to prefer a native subscription over another included relay; disabled,
-   exhausted and cooling-down credentials remain excluded. With equal priorities,
-   prefer fresh known capacity over unknown capacity.
+   Use it to prefer a native subscription over another included relay. With
+   equal priorities, prefer fresh known capacity over unknown capacity.
    Unknown is not unlimited.
    Codex credentials are ranked from their usage observations (response headers,
    plus background wham/usage probes when the quota-aware strategy is active), so

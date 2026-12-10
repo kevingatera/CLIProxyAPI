@@ -355,6 +355,7 @@ func (m *Manager) UnifiedRoutes(model string, now time.Time) []UnifiedRouteStatu
 		if route == nil {
 			continue
 		}
+		freePlan := route.Plan == "free"
 		status := UnifiedRouteStatus{Priority: route.Priority, Provider: a.Provider, AuthID: a.ID, Model: route.Model, Plan: route.Plan, Eligible: !a.Disabled, Reason: "quota unknown"}
 		if _, ok := m.Executor(a.Provider); !ok {
 			status.Eligible = false
@@ -408,14 +409,14 @@ func (m *Manager) UnifiedRoutes(model string, now time.Time) []UnifiedRouteStatu
 						status.DepletionPerHour = depletion
 					}
 					status.QuotaKnown = true
-					if remaining <= 0 {
+					if !freePlan && remaining <= 0 {
 						status.Eligible = false
 						status.Reason = "provider allowance exhausted"
 					}
 				}
 			}
 		}
-		if snapshot.fresh(now) {
+		if !freePlan && snapshot.fresh(now) {
 			credits, count := 0.0, 0
 			for _, metric := range snapshot.Report.Summary {
 				if metric.Key == "monthlyCredits" || metric.Key == "purchasedCredits" || metric.Key == "freeCredits" {
@@ -435,10 +436,12 @@ func (m *Manager) UnifiedRoutes(model string, now time.Time) []UnifiedRouteStatu
 			case quotaExhausted:
 				zero := 0.0
 				status.QuotaKnown, status.Remaining = true, &zero
-				if status.Eligible {
-					status.Reason = "provider allowance exhausted"
+				if !freePlan {
+					if status.Eligible {
+						status.Reason = "provider allowance exhausted"
+					}
+					status.Eligible = false
 				}
-				status.Eligible = false
 				if !reset.IsZero() {
 					status.ResetTime = reset.Format(time.RFC3339)
 				}
@@ -457,7 +460,9 @@ func (m *Manager) UnifiedRoutes(model string, now time.Time) []UnifiedRouteStatu
 				status.ObservedAt = &observedAt
 			}
 		}
-		if status.Eligible && status.QuotaKnown && !codexObserved {
+		if status.Eligible && freePlan {
+			status.Reason = "free plan (provider quota does not block routing)"
+		} else if status.Eligible && status.QuotaKnown && !codexObserved {
 			status.Reason = "fresh provider quota; plan and capacity ranked"
 		}
 		out = append(out, status)
@@ -467,13 +472,13 @@ func (m *Manager) UnifiedRoutes(model string, now time.Time) []UnifiedRouteStatu
 		if a.Eligible != b.Eligible {
 			return a.Eligible
 		}
-		// Preserve included plans unless a binding window has less than five percent headroom.
+		// A binding window below five percent only demotes included plans.
 		comfortableA := a.Remaining == nil || *a.Remaining >= .05
 		comfortableB := b.Remaining == nil || *b.Remaining >= .05
-		includedA := a.Plan == "included" && comfortableA
-		includedB := b.Plan == "included" && comfortableB
-		if includedA != includedB {
-			return includedA
+		preferredA := a.Plan == "free" || (a.Plan == "included" && comfortableA)
+		preferredB := b.Plan == "free" || (b.Plan == "included" && comfortableB)
+		if preferredA != preferredB {
+			return preferredA
 		}
 		if a.Priority != b.Priority {
 			return a.Priority > b.Priority
@@ -491,8 +496,8 @@ func (m *Manager) UnifiedRoutes(model string, now time.Time) []UnifiedRouteStatu
 	return out
 }
 
-// unifiedRoutingPlan turns the eligible routes of a unified model into pinned steps, included
-// plans first. Each step runs through the normal execution path, so a failed step falls back
+// unifiedRoutingPlan turns eligible routes into pinned steps in preference order.
+// Each step runs through the normal execution path, so a failed step falls back
 // by the policy's failure classes (HTTP 402 counts as exhausted).
 func (m *Manager) unifiedRoutingPlan(cfg *config.Config, providers []string, model string) *routingPlan {
 	plan := &routingPlan{
@@ -509,7 +514,9 @@ func (m *Manager) unifiedRoutingPlan(cfg *config.Config, providers []string, mod
 		if _, ok := allowed[provider]; !route.Eligible || !ok {
 			continue
 		}
-		plan.steps = append(plan.steps, routingStep{providers: []string{provider}, authID: route.AuthID})
+		plan.steps = append(plan.steps, routingStep{
+			providers: []string{provider}, authID: route.AuthID, freePlan: route.Plan == "free",
+		})
 		if !slices.Contains(plan.providers, provider) {
 			plan.providers = append(plan.providers, provider)
 		}

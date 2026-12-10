@@ -59,7 +59,10 @@ type routingStep struct {
 	providers []string
 	authID    string
 	exclude   []string
+	freePlan  bool
 }
+
+type freeUnifiedRouteContextKey struct{}
 
 // routingPlan is the operation-independent route for one request. Every step runs through
 // the normal execution pipeline, so aliases, interceptors, retries and payload rules apply.
@@ -229,6 +232,9 @@ func (p *routingPlan) context(ctx context.Context) context.Context {
 }
 
 func (p *routingPlan) stepContext(ctx context.Context, step routingStep) context.Context {
+	if step.freePlan {
+		ctx = context.WithValue(ctx, freeUnifiedRouteContextKey{}, step.authID)
+	}
 	if len(step.exclude) == 0 {
 		return ctx
 	}
