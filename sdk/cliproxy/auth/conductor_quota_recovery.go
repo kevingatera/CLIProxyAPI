@@ -10,17 +10,19 @@ import (
 )
 
 const (
-	// creditQuotaRecoveryTick is how often the sweep looks for cooled Codex credentials.
+	// creditQuotaRecoveryTick is how often the sweep looks for cooled credentials.
 	creditQuotaRecoveryTick = 15 * time.Second
 )
 
-// creditQuotaRecovery probes Codex credentials that are cooling down for quota.
-// The scheduler excludes those credentials before the quota selector sees them,
-// so nothing else refreshes their usage, and a passive observation cannot end
-// a credential_quota cooldown. This loop is the only path that can end one early.
+// creditQuotaRecovery probes Codex and Claude credentials that are cooling
+// down for quota. The scheduler excludes those credentials before the quota
+// selector sees them, so nothing else refreshes their usage, and a passive
+// observation cannot end a quota cooldown. This loop is the only path that
+// can end one early when the provider restores capacity ahead of the deadline.
 type creditQuotaRecovery struct {
 	now          func() time.Time
 	fetch        func(context.Context, codexUsageCredential) (http.Header, error)
+	claudeFetch  func(context.Context, claudeUsageCredential) (bool, error)
 	hostProxyURL string
 
 	mu      sync.Mutex
@@ -39,9 +41,12 @@ type creditQuotaRecoveryEntry struct {
 }
 
 // creditQuotaProbe is one scheduled usage read for a cooling credential.
+// Provider is "codex" (or empty in older tests) or "claude".
 type creditQuotaProbe struct {
 	id           string
+	provider     string
 	cred         codexUsageCredential
+	claudeCred   claudeUsageCredential
 	coolingSince time.Time
 	recoverAt    time.Time
 }
@@ -50,6 +55,7 @@ func newCreditQuotaRecovery(hostProxyURL string) *creditQuotaRecovery {
 	return &creditQuotaRecovery{
 		now:          time.Now,
 		fetch:        fetchCodexUsage,
+		claudeFetch:  fetchClaudeUsage,
 		hostProxyURL: hostProxyURL,
 		entries:      make(map[string]*creditQuotaRecoveryEntry),
 	}
@@ -87,14 +93,23 @@ func (m *Manager) sweepCreditQuotaRecovery(ctx context.Context) []creditQuotaPro
 	now := r.now()
 
 	type cooling struct {
-		cred      codexUsageCredential
-		recoverAt time.Time
+		provider   string
+		cred       codexUsageCredential
+		claudeCred claudeUsageCredential
+		recoverAt  time.Time
 	}
 	found := make(map[string]cooling)
 	m.mu.RLock()
 	for id, a := range m.auths {
 		if isCreditQuotaCooling(a, now) {
-			found[id] = cooling{cred: codexCredentialOf(a, r.hostProxyURL), recoverAt: a.Quota.NextRecoverAt}
+			found[id] = cooling{provider: "codex", cred: codexCredentialOf(a, r.hostProxyURL), recoverAt: a.Quota.NextRecoverAt}
+			continue
+		}
+		if recoverAt, okClaude := claudeQuotaRecoverAt(a, now); okClaude {
+			cred := claudeCredentialOf(a, r.hostProxyURL)
+			if cred.token != "" {
+				found[id] = cooling{provider: "claude", claudeCred: cred, recoverAt: recoverAt}
+			}
 		}
 	}
 	m.mu.RUnlock()
@@ -121,7 +136,7 @@ func (m *Manager) sweepCreditQuotaRecovery(ctx context.Context) []creditQuotaPro
 			continue
 		}
 		entry.inflight = true
-		due = append(due, creditQuotaProbe{id: id, cred: c.cred, coolingSince: entry.coolingSince, recoverAt: entry.recoverAt})
+		due = append(due, creditQuotaProbe{id: id, provider: c.provider, cred: c.cred, claudeCred: c.claudeCred, coolingSince: entry.coolingSince, recoverAt: entry.recoverAt})
 	}
 	return due
 }
@@ -134,10 +149,20 @@ func (m *Manager) runCreditQuotaProbe(ctx context.Context, probe creditQuotaProb
 		return
 	}
 	startedAt := r.now()
-	headers, errFetch := r.fetch(ctx, probe.cred)
 	released := false
-	if errFetch == nil {
-		released = m.applyCreditQuotaProbe(ctx, probe, startedAt, headers)
+	var errFetch error
+	if probe.provider == "claude" {
+		var available bool
+		available, errFetch = r.claudeFetch(ctx, probe.claudeCred)
+		if errFetch == nil && available {
+			released = m.applyClaudeQuotaProbe(ctx, probe, startedAt)
+		}
+	} else {
+		var headers http.Header
+		headers, errFetch = r.fetch(ctx, probe.cred)
+		if errFetch == nil {
+			released = m.applyCreditQuotaProbe(ctx, probe, startedAt, headers)
+		}
 	}
 
 	// The entry stays inflight until this section, so no sweep can start a second probe for it.
