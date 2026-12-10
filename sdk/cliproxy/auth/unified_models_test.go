@@ -177,6 +177,130 @@ func TestUnifiedExhaustedRoutesNeverReachExecutor(t *testing.T) {
 		t.Fatalf("err=%v go=%v paid=%v", err, goExec.models, paidExec.models)
 	}
 }
+
+func TestUnifiedFreePlanIgnoresProviderExhaustion(t *testing.T) {
+	now := time.Now()
+	bucketExhausted := reportUnified(0, now.Add(time.Hour))
+	creditsExhausted := reportUnified(1, now.Add(time.Hour))
+	creditsExhausted.Summary = []pluginapi.QuotaMetric{{Key: "monthlyCredits"}, {Key: "purchasedCredits"}, {Key: "freeCredits"}}
+	for _, test := range []struct {
+		name      string
+		report    pluginapi.QuotaFetchResponse
+		remaining float64
+		reason    string
+	}{
+		{"allowance", bucketExhausted, 0, "provider allowance exhausted"},
+		{"credits", creditsExhausted, 1, "provider credit exhausted"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			m, _, _, cfg := setupUnified(t)
+			cfg.Routing.UnifiedModels.Models[0].Routes[0].Plan = "free"
+			cfg.Routing.UnifiedModels.Models[0].Routes[1].Plan = "included"
+			m.SetConfig(cfg)
+			m.ObserveUnifiedQuota("unified-go-auth", test.report, now)
+			m.ObserveUnifiedQuota("unified-paid-auth", test.report, now)
+
+			routes := m.UnifiedRoutes("cliproxy/unified-test", now)
+			if len(routes) != 2 {
+				t.Fatalf("got %d routes, want 2", len(routes))
+			}
+			free, included := routes[0], routes[1]
+			if free.Plan != "free" {
+				free, included = included, free
+			}
+			if free.Plan != "free" || !free.Eligible || free.Reason != "free plan (provider quota does not block routing)" {
+				t.Errorf("free route = %+v, want eligible with free-plan reason", free)
+			}
+			if !free.QuotaKnown || free.Remaining == nil || *free.Remaining != test.remaining {
+				t.Errorf("free route = %+v, want reported remaining fraction %g", free, test.remaining)
+			}
+			if included.Plan != "included" || included.Eligible || included.Reason != test.reason {
+				t.Errorf("included route = %+v, want ineligible with %q", included, test.reason)
+			}
+		})
+	}
+}
+
+func TestUnifiedFreePlanPreservesRouteBlocks(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		statusCode int
+		reason     string
+	}{
+		{"disabled", 0, "disabled or cooling down"},
+		{"missing executor", 0, "executor unavailable"},
+		{"rate limited", http.StatusTooManyRequests, "disabled or cooling down"},
+		{"payment required", http.StatusPaymentRequired, "disabled or cooling down"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			m, _, _, cfg := setupUnified(t)
+			cfg.Routing.UnifiedModels.Models[0].Routes[0].Plan = "free"
+			m.SetConfig(cfg)
+			const authID = "unified-go-auth"
+			ctx := context.Background()
+			now := time.Now()
+			m.ObserveUnifiedQuota(authID, reportUnified(0, now.Add(time.Hour)), now)
+
+			switch test.name {
+			case "disabled":
+				credential, _ := m.GetByID(authID)
+				credential.Disabled = true
+				if _, err := m.Update(ctx, credential); err != nil {
+					t.Fatal(err)
+				}
+			case "missing executor":
+				m.UnregisterExecutor("unified-go")
+			default:
+				retryAfter := time.Minute
+				m.MarkResult(ctx, Result{
+					AuthID: authID, Provider: "unified-go", Model: "go-wire",
+					Error: &Error{HTTPStatus: test.statusCode}, RetryAfter: &retryAfter,
+				})
+			}
+			routes := m.UnifiedRoutes("cliproxy/unified-test", time.Now())
+			if len(routes) != 2 {
+				t.Fatalf("got %d routes, want 2", len(routes))
+			}
+			free := routes[1]
+			if free.Plan != "free" || free.Eligible || free.Reason != test.reason {
+				t.Errorf("free route = %+v, want ineligible with %q", free, test.reason)
+			}
+		})
+	}
+}
+
+func TestUnifiedFreePlanExecutesWithExhaustedAllowance(t *testing.T) {
+	for _, test := range []struct {
+		name              string
+		includedRemaining float64
+	}{
+		{"only eligible route", 0},
+		{"higher priority than included", 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			m, free, included, cfg := setupUnified(t)
+			routes := cfg.Routing.UnifiedModels.Models[0].Routes
+			routes[0].Plan = "free"
+			routes[0].Priority = 10
+			routes[1].Plan = "included"
+			m.SetConfig(cfg)
+			now := time.Now()
+			reset := now.Add(time.Hour)
+			m.ObserveUnifiedQuota("unified-go-auth", reportUnified(0, reset), now)
+			m.ObserveUnifiedQuota("unified-paid-auth", reportUnified(test.includedRemaining, reset), now)
+
+			req := executor.Request{Model: "cliproxy/unified-test"}
+			providers := []string{"unified-go", "unified-paid"}
+			if _, err := m.Execute(context.Background(), providers, req, executor.Options{}); err != nil {
+				t.Fatalf("unified request failed: %v", err)
+			}
+			if len(free.models) != 1 || free.models[0] != "go-wire" || len(included.models) != 0 {
+				t.Errorf("free = %v, included = %v, want one free route attempt", free.models, included.models)
+			}
+		})
+	}
+}
+
 func TestUnifiedPresentationAndLegacy(t *testing.T) {
 	m, _, _, cfg := setupUnified(t)
 	models := []map[string]any{{"id": "go/native"}, {"id": "cliproxy/unified-test"}}

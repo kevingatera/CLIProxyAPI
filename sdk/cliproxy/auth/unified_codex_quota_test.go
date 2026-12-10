@@ -1,11 +1,13 @@
 package auth
 
 import (
+	"context"
 	"testing"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
 // setupCodexUnified builds a manager whose unified model routes to two Codex credentials
@@ -92,6 +94,30 @@ func TestUnifiedCodexExhaustedRouteIsIneligible(t *testing.T) {
 	}
 	if exhausted.ResetTime == "" {
 		t.Fatalf("exhausted route has no reset time: %+v", exhausted)
+	}
+}
+
+func TestUnifiedFreePlanIgnoresCodexUsageExhaustion(t *testing.T) {
+	clock := &quotaTestClock{now: time.Now()}
+	now := clock.Now()
+	s := newQuotaTestSelector(clock, nil)
+	credential := observed(quotaCodexAuth("codex-free", QuotaState{}), now, usageSignals(100, now.Add(time.Hour)))
+	m, cfg := setupCodexUnified(t, s, credential)
+	cfg.Routing.UnifiedModels.Models[0].Routes[0].Plan = "free"
+	m.SetConfig(cfg)
+	upstream := &unifiedTestExecutor{routingPolicyTestExecutor: routingPolicyTestExecutor{provider: "codex"}}
+	m.RegisterExecutor(upstream)
+
+	got := codexRouteOrder(m, now)
+	if len(got) != 1 || !got[0].Eligible || !got[0].QuotaKnown || got[0].Remaining == nil || *got[0].Remaining != 0 {
+		t.Errorf("routes = %+v, want an eligible free route reporting zero remaining", got)
+	}
+	req := executor.Request{Model: "cliproxy/unified-codex"}
+	if _, err := m.Execute(context.Background(), []string{"codex"}, req, executor.Options{}); err != nil {
+		t.Fatalf("unified Codex request failed: %v", err)
+	}
+	if len(upstream.models) != 1 || upstream.models[0] != "gpt-wire" {
+		t.Errorf("upstream models = %v, want one gpt-wire attempt", upstream.models)
 	}
 }
 

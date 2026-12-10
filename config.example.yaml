@@ -166,6 +166,8 @@ access:
 #     staging-retention: 1m
 
 # Routing strategy for selecting credentials when multiple match.
+# routing.unified-models routes accept plan: included, metered, or free.
+# Free routes ignore provider quota and credit exhaustion. See docs/unified-models.md.
 routing:
   strategy: "round-robin" # round-robin (default), weighted-round-robin, fill-first, quota-aware (Codex only)
   # weighted-round-robin uses each credential's integer weight (default 1, maximum 1,000,000).

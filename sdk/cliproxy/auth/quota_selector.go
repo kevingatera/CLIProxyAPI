@@ -151,6 +151,10 @@ func (s *QuotaAwareSelector) Pick(ctx context.Context, provider, model string, o
 	if provider != "codex" && provider != "mixed" {
 		return s.rr.Pick(ctx, provider, model, opts, auths)
 	}
+	// The unified plan has already checked eligibility for this pinned free route.
+	if ctx != nil && ctx.Value(freeUnifiedRouteContextKey{}) == pinnedAuthIDFromMetadata(opts.Metadata) {
+		return s.rr.Pick(ctx, provider, model, opts, auths)
+	}
 	now := s.clock()
 	available, err := getSelectorAvailableAuths(ctx, auths, provider, model, now)
 	if err != nil {
