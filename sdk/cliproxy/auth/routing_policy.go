@@ -110,19 +110,25 @@ func (m *Manager) routingPlanFor(operation string, providers []string, model str
 	return plan
 }
 
+// effectiveRoutingRule returns the model's override rule, else the policy defaults.
+func effectiveRoutingRule(policy internalconfig.RoutingPolicy, model string) internalconfig.RoutingPolicyRule {
+	trimmed := strings.TrimSpace(model)
+	if override, ok := policy.ModelOverrides[trimmed]; ok {
+		return override
+	}
+	if override, ok := policy.ModelOverrides[strings.TrimSpace(thinking.ParseSuffix(trimmed).ModelName)]; ok {
+		return override
+	}
+	return policy.Defaults
+}
+
 func buildRoutingPlan(policy internalconfig.RoutingPolicy, providers []string, model string) *routingPlan {
 	plan := &routingPlan{
 		fallbackOn: routingFallbackTriggers(policy.Fallback),
 		traceLimit: routingTraceLimit(policy.Observability),
 	}
 
-	rule := policy.Defaults
-	trimmed := strings.TrimSpace(model)
-	if override, ok := policy.ModelOverrides[trimmed]; ok {
-		rule = override
-	} else if override, ok := policy.ModelOverrides[strings.TrimSpace(thinking.ParseSuffix(trimmed).ModelName)]; ok {
-		rule = override
-	}
+	rule := effectiveRoutingRule(policy, model)
 
 	input := make(map[string]struct{}, len(providers))
 	for _, provider := range providers {

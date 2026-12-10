@@ -74,6 +74,12 @@ it is shown separately because tokens cannot be converted to provider allowance
 without a documented conversion. Allowance depletion compares consecutive
 reports of the same window and reset, including usage outside this proxy.
 
+When `routing.policy.enabled` is true, the policy's `auth-order` for a route's provider
+(the model's `model-overrides` entry, else `defaults`) orders credentials of that provider
+inside the same plan tier and priority, ahead of capacity ranking. Unlisted credentials
+follow the listed ones with `include-remaining-auth: true` and are left out without it.
+Plan tiers across providers and providers without an `auth-order` rank as before.
+
 `GET /v8/management/routing/unified-models` explains each route, its eligibility,
 plan, quota freshness, binding remaining fraction, depletion and observed model
 token rate. `GET /v8/management/routing/traces` proves the actual attempts.

@@ -467,16 +467,21 @@ func (m *Manager) UnifiedRoutes(model string, now time.Time) []UnifiedRouteStatu
 		}
 		out = append(out, status)
 	}
+	authRank := unifiedAuthOrderRanks(cfg.Routing.Policy, model)
+	for i := range out {
+		if rank, ok := authRank[strings.ToLower(strings.TrimSpace(out[i].Provider))]; ok && out[i].Eligible {
+			if _, listed := rank.index[out[i].AuthID]; !listed && !rank.includeRemaining {
+				out[i].Eligible = false
+				out[i].Reason = "not in routing policy auth-order"
+			}
+		}
+	}
 	sort.SliceStable(out, func(i, j int) bool {
 		a, b := out[i], out[j]
 		if a.Eligible != b.Eligible {
 			return a.Eligible
 		}
-		// A binding window below five percent only demotes included plans.
-		comfortableA := a.Remaining == nil || *a.Remaining >= .05
-		comfortableB := b.Remaining == nil || *b.Remaining >= .05
-		preferredA := a.Plan == "free" || (a.Plan == "included" && comfortableA)
-		preferredB := b.Plan == "free" || (b.Plan == "included" && comfortableB)
+		preferredA, preferredB := unifiedPreferred(a), unifiedPreferred(b)
 		if preferredA != preferredB {
 			return preferredA
 		}
@@ -493,7 +498,89 @@ func (m *Manager) UnifiedRoutes(model string, now time.Time) []UnifiedRouteStatu
 		}
 		return a.AuthID < b.AuthID
 	})
+	applyUnifiedAuthOrder(out, authRank)
 	return out
+}
+
+// unifiedPreferred reports whether a route sits in the preferred plan tier. A binding
+// window below five percent only demotes included plans.
+func unifiedPreferred(s UnifiedRouteStatus) bool {
+	return s.Plan == "free" || (s.Plan == "included" && (s.Remaining == nil || *s.Remaining >= .05))
+}
+
+type unifiedAuthRank struct {
+	index            map[string]int
+	includeRemaining bool
+}
+
+// unifiedAuthOrderRanks maps each provider to its policy auth-order for model. It is empty
+// when the policy is disabled, so unified ranking then stays purely capacity based.
+func unifiedAuthOrderRanks(policy config.RoutingPolicy, model string) map[string]unifiedAuthRank {
+	if !policy.Enabled {
+		return nil
+	}
+	ranks := make(map[string]unifiedAuthRank)
+	for _, route := range effectiveRoutingRule(policy, model).Route {
+		provider := strings.ToLower(strings.TrimSpace(route.Provider))
+		if _, dup := ranks[provider]; dup {
+			continue
+		}
+		rank := unifiedAuthRank{index: make(map[string]int, len(route.AuthOrder)), includeRemaining: route.IncludeRemainingAuth}
+		for _, raw := range route.AuthOrder {
+			if id := strings.TrimSpace(raw); id != "" {
+				if _, dup := rank.index[id]; !dup {
+					rank.index[id] = len(rank.index)
+				}
+			}
+		}
+		if len(rank.index) > 0 {
+			ranks[provider] = rank
+		}
+	}
+	return ranks
+}
+
+// applyUnifiedAuthOrder reorders same-provider routes by policy auth-order after the plan,
+// priority and capacity sort. Within each run of routes sharing eligibility, plan tier and
+// priority, a provider's routes keep the slots they already hold and only swap among them.
+// Cross-provider order is therefore unchanged, and the result stays a consistent ordering.
+// Routes missing from the auth-order rank after listed ones.
+func applyUnifiedAuthOrder(out []UnifiedRouteStatus, ranks map[string]unifiedAuthRank) {
+	if len(ranks) == 0 {
+		return
+	}
+	for start := 0; start < len(out); {
+		end := start + 1
+		for end < len(out) && out[end].Eligible == out[start].Eligible &&
+			unifiedPreferred(out[end]) == unifiedPreferred(out[start]) && out[end].Priority == out[start].Priority {
+			end++
+		}
+		slots := make(map[string][]int)
+		for i := start; i < end; i++ {
+			provider := strings.ToLower(strings.TrimSpace(out[i].Provider))
+			if _, ok := ranks[provider]; ok {
+				slots[provider] = append(slots[provider], i)
+			}
+		}
+		for provider, idx := range slots {
+			rank := ranks[provider]
+			group := make([]UnifiedRouteStatus, len(idx))
+			for k, i := range idx {
+				group[k] = out[i]
+			}
+			position := func(id string) int {
+				if p, ok := rank.index[id]; ok {
+					return p
+				}
+				return len(rank.index)
+			}
+			sort.SliceStable(group, func(a, b int) bool { return position(group[a].AuthID) < position(group[b].AuthID) })
+			for k, i := range idx {
+				out[i] = group[k]
+			}
+		}
+		start = end
+	}
 }
 
 // unifiedRoutingPlan turns eligible routes into pinned steps in preference order.

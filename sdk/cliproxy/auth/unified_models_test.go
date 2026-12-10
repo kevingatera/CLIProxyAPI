@@ -18,11 +18,13 @@ import (
 type unifiedTestExecutor struct {
 	routingPolicyTestExecutor
 	models []string
+	auths  []string
 	fail   bool
 }
 
 func (e *unifiedTestExecutor) Execute(ctx context.Context, a *Auth, r executor.Request, o executor.Options) (executor.Response, error) {
 	e.models = append(e.models, r.Model)
+	e.auths = append(e.auths, a.ID)
 	if e.fail {
 		return executor.Response{}, &Error{HTTPStatus: http.StatusTooManyRequests, Message: "capacity exhausted"}
 	}
@@ -562,5 +564,151 @@ func TestUnifiedRefreshContinuesPastStalledFetch(t *testing.T) {
 	waitUnifiedCondition(t, "second paid fetch", func() bool { return count("unified-paid-auth") == 2 })
 	if got := count("unified-go-auth"); got != 1 {
 		t.Fatalf("stalled credential fetches = %d, want 1 while its first call is in flight", got)
+	}
+}
+
+// setupUnifiedAuthOrder registers two credentials of one provider. "high" has more
+// remaining quota than "low", so capacity ranking alone puts it first.
+func setupUnifiedAuthOrder(t *testing.T) (*Manager, *unifiedTestExecutor, *config.Config, time.Time) {
+	t.Helper()
+	cfg := &config.Config{Routing: config.RoutingConfig{UnifiedModels: config.UnifiedModels{Enabled: true, Models: []config.UnifiedModel{{ID: "unified-order", Routes: []config.UnifiedModelRoute{
+		{Provider: "order-prov", Source: "order/native", Model: "order-wire", Plan: "included"},
+		{Provider: "order-paid", Source: "order/paid", Model: "paid-wire", Plan: "metered"},
+	}}}}}}
+	m := NewManager(nil, nil, nil)
+	m.SetConfig(cfg)
+	exec := &unifiedTestExecutor{routingPolicyTestExecutor: routingPolicyTestExecutor{provider: "order-prov"}}
+	m.RegisterExecutor(exec)
+	m.RegisterExecutor(&unifiedTestExecutor{routingPolicyTestExecutor: routingPolicyTestExecutor{provider: "order-paid"}})
+	for _, a := range []*Auth{
+		{ID: "order-high", Provider: "order-prov", Status: StatusActive},
+		{ID: "order-low", Provider: "order-prov", Status: StatusActive},
+		{ID: "order-extra", Provider: "order-prov", Status: StatusActive},
+		{ID: "order-paid-auth", Provider: "order-paid", Status: StatusActive},
+	} {
+		if _, err := m.Register(context.Background(), a); err != nil {
+			t.Fatal(err)
+		}
+		source := "order/native"
+		if a.Provider == "order-paid" {
+			source = "order/paid"
+		}
+		registry.GetGlobalRegistry().RegisterClient(a.ID, a.Provider, []*registry.ModelInfo{{ID: source}, {ID: "cliproxy/unified-order"}})
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(a.ID) })
+	}
+	now := time.Now()
+	m.ObserveUnifiedQuota("order-high", reportUnified(.9, now.Add(time.Hour)), now)
+	m.ObserveUnifiedQuota("order-low", reportUnified(.3, now.Add(time.Hour)), now)
+	m.ObserveUnifiedQuota("order-extra", reportUnified(.6, now.Add(time.Hour)), now)
+	return m, exec, cfg, now
+}
+
+func unifiedRouteIDs(routes []UnifiedRouteStatus, eligibleOnly bool) []string {
+	var ids []string
+	for _, r := range routes {
+		if !eligibleOnly || r.Eligible {
+			ids = append(ids, r.AuthID)
+		}
+	}
+	return ids
+}
+
+func equalIDs(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func orderPolicy(enabled bool, includeRemaining bool, ids ...string) config.RoutingPolicy {
+	return config.RoutingPolicy{Enabled: enabled, Defaults: config.RoutingPolicyRule{Route: []config.RoutingPolicyRoute{
+		{Provider: "order-prov", AuthOrder: ids, IncludeRemainingAuth: includeRemaining},
+	}}}
+}
+
+func TestUnifiedAuthOrderBeatsCapacity(t *testing.T) {
+	m, exec, cfg, now := setupUnifiedAuthOrder(t)
+	const model = "cliproxy/unified-order"
+	if got := unifiedRouteIDs(m.UnifiedRoutes(model, now), true); !equalIDs(got, []string{"order-high", "order-extra", "order-low", "order-paid-auth"}) {
+		t.Fatalf("baseline capacity order: %v", got)
+	}
+	cfg.Routing.Policy = orderPolicy(true, true, "order-low", "order-extra")
+	m.SetConfig(cfg)
+	got := unifiedRouteIDs(m.UnifiedRoutes(model, now), true)
+	// The metered route keeps its tier below every included credential.
+	if want := []string{"order-low", "order-extra", "order-high", "order-paid-auth"}; !equalIDs(got, want) {
+		t.Fatalf("order %v, want %v", got, want)
+	}
+	if _, err := m.Execute(context.Background(), []string{"order-prov", "order-paid"}, executor.Request{Model: model}, executor.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(exec.auths) != 1 || exec.auths[0] != "order-low" {
+		t.Fatalf("used %v, want order-low", exec.auths)
+	}
+}
+
+func TestUnifiedAuthOrderExcludesUnlistedWithoutIncludeRemaining(t *testing.T) {
+	m, _, cfg, now := setupUnifiedAuthOrder(t)
+	cfg.Routing.Policy = orderPolicy(true, false, "order-low", "order-extra")
+	m.SetConfig(cfg)
+	got := unifiedRouteIDs(m.UnifiedRoutes("cliproxy/unified-order", now), true)
+	if want := []string{"order-low", "order-extra", "order-paid-auth"}; !equalIDs(got, want) {
+		t.Fatalf("order %v, want %v", got, want)
+	}
+	plan := m.unifiedRoutingPlan(cfg, []string{"order-prov", "order-paid"}, "cliproxy/unified-order")
+	for _, step := range plan.steps {
+		if step.authID == "order-high" {
+			t.Fatalf("unlisted credential in plan: %+v", plan.steps)
+		}
+	}
+}
+
+func TestUnifiedAuthOrderFallsToNextWhenFirstIneligible(t *testing.T) {
+	m, exec, cfg, now := setupUnifiedAuthOrder(t)
+	cfg.Routing.Policy = orderPolicy(true, true, "order-low", "order-extra")
+	m.SetConfig(cfg)
+	first, _ := m.GetByID("order-low")
+	first.Disabled = true
+	if _, err := m.Update(context.Background(), first); err != nil {
+		t.Fatal(err)
+	}
+	got := unifiedRouteIDs(m.UnifiedRoutes("cliproxy/unified-order", now), true)
+	if len(got) == 0 || got[0] != "order-extra" {
+		t.Fatalf("order %v, want order-extra first", got)
+	}
+	if _, err := m.Execute(context.Background(), []string{"order-prov", "order-paid"}, executor.Request{Model: "cliproxy/unified-order"}, executor.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(exec.auths) != 1 || exec.auths[0] != "order-extra" {
+		t.Fatalf("used %v", exec.auths)
+	}
+}
+
+func TestUnifiedAuthOrderModelOverrideWins(t *testing.T) {
+	m, _, cfg, now := setupUnifiedAuthOrder(t)
+	policy := orderPolicy(true, true, "order-low")
+	policy.ModelOverrides = map[string]config.RoutingPolicyRule{"cliproxy/unified-order": {Route: []config.RoutingPolicyRoute{
+		{Provider: "order-prov", AuthOrder: []string{"order-extra", "order-low"}, IncludeRemainingAuth: true},
+	}}}
+	cfg.Routing.Policy = policy
+	m.SetConfig(cfg)
+	got := unifiedRouteIDs(m.UnifiedRoutes("cliproxy/unified-order", now), true)
+	if want := []string{"order-extra", "order-low", "order-high", "order-paid-auth"}; !equalIDs(got, want) {
+		t.Fatalf("order %v, want %v", got, want)
+	}
+}
+
+func TestUnifiedAuthOrderIgnoredWhenPolicyDisabled(t *testing.T) {
+	m, _, cfg, now := setupUnifiedAuthOrder(t)
+	cfg.Routing.Policy = orderPolicy(false, false, "order-low")
+	m.SetConfig(cfg)
+	got := unifiedRouteIDs(m.UnifiedRoutes("cliproxy/unified-order", now), true)
+	if want := []string{"order-high", "order-extra", "order-low", "order-paid-auth"}; !equalIDs(got, want) {
+		t.Fatalf("order %v, want %v", got, want)
 	}
 }
