@@ -395,19 +395,24 @@ func isDevinRequestPermissionDeniedText(text string) bool {
 		strings.Contains(lower, "blocked by our content policy")
 }
 
-// IsCreditBalanceTooLow reports the Anthropic 400 response returned when a
-// credential's API credit balance is exhausted.
+// IsCreditBalanceTooLow reports the Anthropic 400 or CommandCode 429 response
+// returned when a credential's API credit balance is exhausted.
 func IsCreditBalanceTooLow(status int, err error) bool {
 	if status <= 0 && err != nil {
 		status = HTTPStatusFromError(err)
 	}
-	if status != http.StatusBadRequest || err == nil {
+	switch status {
+	case http.StatusBadRequest:
+		return hasCreditBalanceTooLowBody(err, "your credit balance is too low")
+	case http.StatusTooManyRequests:
+		// The insufficient_quota code is shared by OpenAI-compatible providers.
+		return hasCreditBalanceTooLowBody(err, "you have insufficient credits to make this request")
+	default:
 		return false
 	}
-	return hasCreditBalanceTooLowBody(err)
 }
 
-func hasCreditBalanceTooLowBody(err error) bool {
+func hasCreditBalanceTooLowBody(err error, messagePrefix string) bool {
 	if err == nil {
 		return false
 	}
@@ -424,7 +429,7 @@ func hasCreditBalanceTooLowBody(err error) bool {
 	}
 	for _, path := range []string{"error.message", "message", "response.error.message", "body.error.message"} {
 		msg := strings.ToLower(strings.TrimSpace(ojson.Get(body, path).String()))
-		if strings.HasPrefix(msg, "your credit balance is too low") {
+		if strings.HasPrefix(msg, messagePrefix) {
 			return true
 		}
 	}

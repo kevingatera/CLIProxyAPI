@@ -1812,6 +1812,78 @@ func TestManager_AnthropicCreditBalanceTooLowRotatesCredentialAndRebindsSession(
 	}
 }
 
+func TestManager_CommandCodeInsufficientQuotaCoolsDownAndRotatesCredential(t *testing.T) {
+	const provider = "openai-compatible-command-code"
+	const model = "deepseek/deepseek-v4.1-flash"
+	const depletedID = "openai-compatibility:command-code:aaaaaaaaaaaaaaaa"
+	const availableID = "openai-compatibility:command-code:bbbbbbbbbbbbbbbb"
+	executor := &authFallbackExecutor{
+		id: provider,
+		executeErrors: map[string]error{
+			depletedID: &Error{
+				HTTPStatus: http.StatusTooManyRequests,
+				Message:    `{"error":{"message":"You have insufficient credits to make this request. Please purchase more credits to continue using the service.","type":"rate_limit_error","code":"insufficient_quota"}}`,
+			},
+		},
+	}
+
+	affinity := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback: &RoundRobinSelector{},
+		TTL:      time.Hour,
+	})
+	t.Cleanup(affinity.Stop)
+	m := NewManager(nil, affinity, nil)
+	m.SetRetryConfig(2, 30*time.Second, 0)
+	m.RegisterExecutor(executor)
+	ctx := context.Background()
+	reg := registry.GetGlobalRegistry()
+	for _, id := range []string{depletedID, availableID} {
+		reg.RegisterClient(id, provider, []*registry.ModelInfo{{ID: model}})
+		t.Cleanup(func() { reg.UnregisterClient(id) })
+		if _, errRegister := m.Register(ctx, &Auth{ID: id, Provider: provider}); errRegister != nil {
+			t.Fatalf("register credential: %v", errRegister)
+		}
+	}
+
+	opts := cliproxyexecutor.Options{Metadata: map[string]any{
+		cliproxyexecutor.DerivedSessionIDMetadataKey: "commandcode-insufficient-quota",
+	}}
+	started := time.Now()
+	for range 2 {
+		resp, errExecute := m.Execute(ctx, []string{provider}, cliproxyexecutor.Request{Model: model}, opts)
+		if errExecute != nil {
+			t.Fatalf("expected fallback to the next credential, got error: %v", errExecute)
+		}
+		if got := string(resp.Payload); got != availableID {
+			t.Fatalf("served by %q, want %q", got, availableID)
+		}
+	}
+	finished := time.Now()
+	wantCalls := []string{depletedID, availableID, availableID}
+	if calls := executor.ExecuteCalls(); !slices.Equal(calls, wantCalls) {
+		t.Fatalf("credential calls = %v, want %v", calls, wantCalls)
+	}
+
+	depleted, ok := m.GetByID(depletedID)
+	if !ok {
+		t.Fatal("expected depleted credential to remain registered")
+	}
+	state := depleted.ModelStates[model]
+	if state == nil || !state.Unavailable {
+		t.Fatal("expected depleted credential to be unavailable for the model")
+	}
+	if state.NextRetryAfter.Before(started.Add(30*time.Minute)) || state.NextRetryAfter.After(finished.Add(30*time.Minute)) {
+		t.Fatalf("cooldown expires at %v, want 30 minutes after failure", state.NextRetryAfter)
+	}
+	views := CooldownSnapshotForAuth(depleted, finished)
+	if len(views) != 1 || views[0].ModelKey != model || views[0].Reason != "payment_required" || views[0].HTTPStatus != http.StatusTooManyRequests {
+		t.Fatalf("expected payment_required cooldown for %s with upstream status 429, got %+v", model, views)
+	}
+	if blocked, _, _ := isAuthBlockedForModel(depleted, model, state.NextRetryAfter); blocked {
+		t.Fatal("expected depleted credential to be eligible when the cooldown expires")
+	}
+}
+
 func TestManager_DeepSeekCredentialFailuresRotateCredential(t *testing.T) {
 	tests := []struct {
 		name      string
