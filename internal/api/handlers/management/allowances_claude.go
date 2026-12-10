@@ -127,26 +127,59 @@ func claudeWindows(signals map[string]string) []claudeWindow {
 	return windows
 }
 
-// claudeFamilyModels picks the registered models a per-model weekly window caps.
-func claudeFamilyModels(models []string, family string) []string {
-	var named []string
-	for _, model := range models {
-		if strings.Contains(strings.ToLower(model), family) {
-			named = append(named, model)
+// claudeModels maps each model ID a credential serves to the canonical model behind it. A
+// per-model window caps the canonical model, however the public ID spells it: a unified alias
+// backed by Fable has no "fable" in its name, and a model named like Fable may be backed by Opus.
+type claudeModels map[string]string
+
+func newClaudeModels(infos []*registry.ModelInfo, unified config.UnifiedModels) claudeModels {
+	models := claudeModels{}
+	for _, info := range infos {
+		if info != nil {
+			models[info.ID] = canonicalClaudeModelID(info, unified)
 		}
 	}
+	return models
+}
+
+// canonicalClaudeModelID is the registry's canonical ID where it has one, the Claude route of a
+// unified alias otherwise, and the ID itself for a model that is not an alias.
+func canonicalClaudeModelID(info *registry.ModelInfo, unified config.UnifiedModels) string {
+	if id := strings.TrimSpace(info.MetadataModelID); id != "" {
+		return id
+	}
+	if model := unified.Find(info.ID); model != nil {
+		for _, route := range model.Routes {
+			if route.Matches("claude", "") {
+				return route.Source
+			}
+		}
+	}
+	return info.ID
+}
+
+// family lists, sorted, the public IDs of the models in a family: a per-model weekly window caps
+// those models.
+func (m claudeModels) family(family string) []string {
+	var named []string
+	for id, canonical := range m {
+		if strings.Contains(strings.ToLower(canonical), family) {
+			named = append(named, id)
+		}
+	}
+	sort.Strings(named)
 	return named
 }
 
 // claudeAllowanceReport turns one credential's received headers into allowance buckets. A
 // per-model weekly window names the credential's registered models of that family, and is
 // dropped when it has none, since it could not be scoped.
-func claudeAllowanceReport(signals map[string]string, models []string) (capacity.Report, error) {
+func claudeAllowanceReport(signals map[string]string, models claudeModels) (capacity.Report, error) {
 	group := capacity.Group{DisplayName: "Claude"}
 	for _, window := range claudeWindows(signals) {
 		bucket := capacity.Bucket{Scope: "account", Window: window.name, RemainingFraction: window.remaining}
 		if window.family != "" {
-			bucket.Scope, bucket.Models = "model", claudeFamilyModels(models, window.family)
+			bucket.Scope, bucket.Models = "model", models.family(window.family)
 			if len(bucket.Models) == 0 {
 				continue
 			}
@@ -178,7 +211,7 @@ func (c closedWindow) appliesTo(model string) bool {
 // Fable window, so the rejection a Fable 429 left would vanish. The per-model observations the
 // manager already keeps hold it: each window is decided by the newest observation that carries
 // it, and that observation is read live because the cached snapshot can be minutes old.
-func claudeClosedWindows(a *coreauth.Auth, models []string, now time.Time) []closedWindow {
+func claudeClosedWindows(a *coreauth.Auth, models claudeModels, now time.Time) []closedWindow {
 	type observation struct {
 		window  claudeWindow
 		signals map[string]string
@@ -219,7 +252,7 @@ func claudeClosedWindows(a *coreauth.Auth, models []string, now time.Time) []clo
 		}
 		window := closedWindow{name: o.window.name, until: until}
 		if o.window.family != "" {
-			if window.models = claudeFamilyModels(models, o.window.family); len(window.models) == 0 {
+			if window.models = models.family(o.window.family); len(window.models) == 0 {
 				continue
 			}
 		}
@@ -274,9 +307,9 @@ func (h *Handler) claudeAllowance(a *coreauth.Auth) allowanceResult {
 		return allowanceResult{err: errNoClaudeSignals}
 	}
 	h.mu.Lock()
-	overrides := h.cfg.Routing.Allowances.PlanOverrides
+	overrides, unified := h.cfg.Routing.Allowances.PlanOverrides, h.cfg.Routing.UnifiedModels
 	h.mu.Unlock()
-	models := modelIDs(registry.GetGlobalRegistry().GetModelsForClient(a.ID))
+	models := newClaudeModels(registry.GetGlobalRegistry().GetModelsForClient(a.ID), unified)
 	report, err := claudeAllowanceReport(a.Quota.Signals, models)
 	if err != nil {
 		return allowanceResult{err: err}
@@ -284,15 +317,4 @@ func (h *Handler) claudeAllowance(a *coreauth.Auth) allowanceResult {
 	plan := claudePlan(a, overrides)
 	report.Groups[0].DisplayName = "Claude " + plan
 	return allowanceResult{report: report, plan: plan, handled: true, observedAt: a.Quota.ObservedAt.UTC()}
-}
-
-func modelIDs(infos []*registry.ModelInfo) []string {
-	ids := make([]string, 0, len(infos))
-	for _, info := range infos {
-		if info != nil && !slices.Contains(ids, info.ID) {
-			ids = append(ids, info.ID)
-		}
-	}
-	sort.Strings(ids)
-	return ids
 }

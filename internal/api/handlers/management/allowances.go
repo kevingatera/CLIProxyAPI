@@ -45,7 +45,7 @@ func (h *Handler) collectorSnapshot(c *gin.Context) *capacity.Snapshot {
 		c.Status(http.StatusUnauthorized)
 		return nil
 	}
-	if h.authManager == nil {
+	if h.manager() == nil {
 		c.Status(http.StatusServiceUnavailable)
 		return nil
 	}
@@ -55,6 +55,13 @@ func (h *Handler) collectorSnapshot(c *gin.Context) *capacity.Snapshot {
 		return nil
 	}
 	return snapshot
+}
+
+// manager returns the auth manager under the lock SetAuthManager takes to swap it.
+func (h *Handler) manager() *coreauth.Manager {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.authManager
 }
 
 // allowanceFlight is one collection shared by every caller that misses the cache meanwhile.
@@ -128,11 +135,11 @@ func (h *Handler) collectAllowanceSnapshot(ctx context.Context) *capacity.Snapsh
 	now := time.Now().UTC()
 	snapshot := capacity.Snapshot{Version: capacity.Version, GeneratedAt: now, ExpiresAt: now.Add(10 * time.Minute), Accounts: []capacity.Account{}}
 	h.mu.Lock()
-	host := h.pluginHost
+	host, manager := h.pluginHost, h.authManager
 	h.mu.Unlock()
 	groups := map[string]int{}
 	var jobs []allowanceJob
-	for _, a := range h.authManager.List() {
+	for _, a := range manager.List() {
 		if a == nil || a.Disabled {
 			continue
 		}
@@ -300,16 +307,16 @@ func validAllowanceAccount(account capacity.Account, snapshot capacity.Snapshot,
 // Credentials it does not cover are left for the native refresh.
 func (h *Handler) refreshAllowanceService(ctx context.Context) {
 	h.mu.Lock()
-	cfg := h.cfg.Routing.Allowances
+	cfg, manager := h.cfg.Routing.Allowances, h.authManager
 	h.mu.Unlock()
-	if cfg.ServiceURL == "" || len(cfg.ServiceKey) < 32 || h.authManager == nil {
+	if cfg.ServiceURL == "" || len(cfg.ServiceKey) < 32 || manager == nil {
 		return
 	}
 	snapshot, err := capacity.Fetch(ctx, &http.Client{}, cfg.ServiceURL, cfg.ServiceKey)
 	if err != nil {
 		return
 	}
-	observeAllowanceSnapshot(h.authManager, snapshot, time.Now())
+	observeAllowanceSnapshot(manager, snapshot, time.Now())
 }
 
 func observeAllowanceSnapshot(manager *coreauth.Manager, snapshot capacity.Snapshot, now time.Time) {

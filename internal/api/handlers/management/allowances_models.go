@@ -69,7 +69,7 @@ type modelCandidate struct {
 // support each model), not from the unified-models config, so legacy model IDs are covered.
 func (h *Handler) modelCapacityReport(snapshot *capacity.Snapshot, now time.Time) modelCapacityReport {
 	h.mu.Lock()
-	weights := h.cfg.Routing.Allowances.EffectivePlanWeights()
+	weights, unified, manager := h.cfg.Routing.Allowances.EffectivePlanWeights(), h.cfg.Routing.UnifiedModels, h.authManager
 	h.mu.Unlock()
 
 	accountByIndex := map[string]*capacity.Account{}
@@ -81,7 +81,7 @@ func (h *Handler) modelCapacityReport(snapshot *capacity.Snapshot, now time.Time
 	// Disabled is read from the live auth, not the cached snapshot, so a credential disabled
 	// since the last collection stops counting at once.
 	candidates := map[string]map[string]modelCandidate{}
-	for _, a := range h.authManager.List() {
+	for _, a := range manager.List() {
 		if a == nil || a.Disabled {
 			continue
 		}
@@ -93,7 +93,7 @@ func (h *Handler) modelCapacityReport(snapshot *capacity.Snapshot, now time.Time
 		}
 		infos := registry.GetGlobalRegistry().GetModelsForClient(a.ID)
 		if isClaudeAllowanceAuth(a) {
-			candidate.closed = claudeClosedWindows(a, modelIDs(infos), now)
+			candidate.closed = claudeClosedWindows(a, newClaudeModels(infos, unified), now)
 		}
 		for _, info := range infos {
 			if candidates[info.ID] == nil {
