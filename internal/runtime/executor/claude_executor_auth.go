@@ -126,8 +126,21 @@ func (e *ClaudeExecutor) PrepareRequestAuth(ctx context.Context, auth *cliproxya
 	claudeauth.StoreMetadataString(&auth.Metadata, "email", profile.Account.Email)
 	claudeauth.StoreMetadataString(&auth.Metadata, "organization_uuid", profile.Organization.UUID)
 	claudeauth.StoreMetadataString(&auth.Metadata, "organization_name", profile.Organization.Name)
+	syncClaudePlanMetadata(auth, profile.Organization.OrganizationType, profile.Organization.RateLimitTier)
 	claudeauth.StoreMetadataString(&auth.Metadata, claudeAccountProfileCheckedAtKey, time.Now().UTC().Format(time.RFC3339))
 	return auth, nil
+}
+
+// syncClaudePlanMetadata records the plan a successful profile lookup named. A lookup is
+// authoritative, so a field it omits is removed rather than left to mix with the other one.
+func syncClaudePlanMetadata(auth *cliproxyauth.Auth, organizationType, rateLimitTier string) {
+	for key, value := range map[string]string{"organization_type": organizationType, "rate_limit_tier": rateLimitTier} {
+		if value = strings.TrimSpace(value); value != "" {
+			claudeauth.StoreMetadataString(&auth.Metadata, key, value)
+		} else {
+			claudeauth.DeleteMetadataKey(&auth.Metadata, key)
+		}
+	}
 }
 
 func (e *ClaudeExecutor) fetchClaudeOAuthProfile(ctx context.Context, auth *cliproxyauth.Auth, apiKey string) (*claudeauth.OAuthProfile, error) {
@@ -175,6 +188,9 @@ func (e *ClaudeExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (
 	claudeauth.StoreMetadataString(&auth.Metadata, "account_uuid", td.AccountUUID)
 	claudeauth.StoreMetadataString(&auth.Metadata, "organization_uuid", td.OrganizationUUID)
 	claudeauth.StoreMetadataString(&auth.Metadata, "organization_name", td.OrganizationName)
+	if td.ProfileResolved {
+		syncClaudePlanMetadata(auth, td.OrganizationType, td.RateLimitTier)
+	}
 	claudeauth.StoreMetadataValue(&auth.Metadata, "expired", td.Expire)
 	claudeauth.StoreMetadataValue(&auth.Metadata, "type", "claude")
 	claudeauth.StoreMetadataValue(&auth.Metadata, "last_refresh", time.Now().Format(time.RFC3339))

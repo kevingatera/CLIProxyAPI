@@ -605,6 +605,9 @@ type AllowancesConfig struct {
 	CollectorKey string `yaml:"collector-key,omitempty" json:"-"`
 	ServiceURL   string `yaml:"service-url,omitempty" json:"-"`
 	ServiceKey   string `yaml:"service-key,omitempty" json:"-"`
+	// PlanOverrides names a Claude credential's plan by auth ID or file name, for credentials
+	// whose OAuth profile names none. The value is a weight-table name such as "claude max".
+	PlanOverrides map[string]string `yaml:"plan-overrides,omitempty" json:"-"`
 }
 
 // RoutingPolicy configures explicit model routing order and fallback behavior.

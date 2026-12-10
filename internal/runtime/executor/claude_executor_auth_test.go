@@ -120,6 +120,44 @@ func TestClaudeExecutorPrepareRequestAuthPopulatesCredentialIdentity(t *testing.
 	}
 }
 
+func TestClaudeExecutorPrepareRequestAuthStoresPlanFromProfile(t *testing.T) {
+	executor := NewClaudeExecutor(&config.Config{})
+	executor.oauthProfileFetcher = func(context.Context, *cliproxyauth.Auth, string) (*claudeauth.OAuthProfile, error) {
+		profile := &claudeauth.OAuthProfile{}
+		profile.Account.UUID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+		profile.Organization.OrganizationType = "claude_max"
+		profile.Organization.RateLimitTier = "default_claude_max_5x"
+		return profile, nil
+	}
+	auth := &cliproxyauth.Auth{
+		ID:         "claude-plan-credential",
+		Attributes: map[string]string{"api_key": "sk-ant-oat-plan"},
+		// A tier left from an earlier plan must not outlive a profile that names the new one.
+		Metadata: map[string]any{"type": "claude", "rate_limit_tier": "default_claude_pro"},
+	}
+	prepared, errPrepare := executor.PrepareRequestAuth(context.Background(), auth)
+	if errPrepare != nil {
+		t.Fatalf("PrepareRequestAuth() error = %v", errPrepare)
+	}
+	if got := claudeauth.ReadMetadataString(&prepared.Metadata, "organization_type"); got != "claude_max" {
+		t.Fatalf("organization_type = %q, want claude_max", got)
+	}
+	if got := claudeauth.ReadMetadataString(&prepared.Metadata, "rate_limit_tier"); got != "default_claude_max_5x" {
+		t.Fatalf("rate_limit_tier = %q, want the profile's tier", got)
+	}
+}
+
+func TestSyncClaudePlanMetadataClearsFieldsTheProfileOmits(t *testing.T) {
+	auth := &cliproxyauth.Auth{Metadata: map[string]any{"organization_type": "claude_max", "rate_limit_tier": "default_claude_max_5x"}}
+	syncClaudePlanMetadata(auth, "claude_pro", "")
+	if got := claudeauth.ReadMetadataString(&auth.Metadata, "organization_type"); got != "claude_pro" {
+		t.Fatalf("organization_type = %q, want claude_pro", got)
+	}
+	if _, stale := auth.Metadata["rate_limit_tier"]; stale {
+		t.Fatalf("stale tier mixed with the new plan: %#v", auth.Metadata)
+	}
+}
+
 func TestClaudeExecutorPrepareRequestAuthMigratesFiveDevicesToOne(t *testing.T) {
 	legacy := []string{
 		"0000000000000000000000000000000000000000000000000000000000000000",

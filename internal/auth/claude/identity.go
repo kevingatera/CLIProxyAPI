@@ -372,6 +372,19 @@ func StoreMetadataString(metadata *map[string]any, key, value string) {
 	(*metadata)[key] = value
 }
 
+// DeleteMetadataKey removes a metadata entry under the metadata lock.
+func DeleteMetadataKey(metadata *map[string]any, key string) {
+	if metadata == nil {
+		return
+	}
+	claudeDevicePoolMu.Lock()
+	defer claudeDevicePoolMu.Unlock()
+
+	if *metadata != nil {
+		delete(*metadata, key)
+	}
+}
+
 // StoreMetadataValue writes an arbitrary metadata entry under the metadata lock,
 // initializing the map when needed.
 func StoreMetadataValue(metadata *map[string]any, key string, value any) {

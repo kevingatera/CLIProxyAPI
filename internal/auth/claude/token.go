@@ -41,6 +41,10 @@ type ClaudeTokenStorage struct {
 	// OrganizationName is the display name returned by OAuth.
 	OrganizationName string `json:"organization_name,omitempty"`
 
+	// OrganizationType and RateLimitTier are the subscription fields of the OAuth profile.
+	OrganizationType string `json:"organization_type,omitempty"`
+	RateLimitTier    string `json:"rate_limit_tier,omitempty"`
+
 	// DeviceIDs contains the single device identity assigned to this credential.
 	DeviceIDs []string `json:"claude_device_ids,omitempty"`
 

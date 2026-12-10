@@ -432,6 +432,20 @@ func TestMergeRefreshedAuth(t *testing.T) {
 	})
 }
 
+// A relogin whose profile named no plan must not take the plan back from the old file.
+func TestMergeExistingAuthMetadataClaudeDoesNotRestoreOldPlan(t *testing.T) {
+	target := &Auth{Provider: "claude", Metadata: map[string]any{"type": "claude"}}
+	MergeExistingAuthMetadata(target, map[string]any{"organization_type": "claude_max", "rate_limit_tier": "default_claude_max_5x", "priority": 3})
+	for _, key := range []string{"organization_type", "rate_limit_tier"} {
+		if _, exists := target.Metadata[key]; exists {
+			t.Fatalf("restored old Claude plan field %s", key)
+		}
+	}
+	if target.Metadata["priority"] != 3 {
+		t.Fatalf("operator metadata lost: %#v", target.Metadata)
+	}
+}
+
 func TestMergeExistingAuthMetadataMetaDoesNotRestoreOldKey(t *testing.T) {
 	// A new device login can succeed while API key minting fails.
 	// Its DCA credential must not inherit the previous login's API key.

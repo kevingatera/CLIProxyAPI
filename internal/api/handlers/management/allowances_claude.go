@@ -3,6 +3,7 @@ package management
 import (
 	"errors"
 	"math"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -127,18 +128,61 @@ func claudeAllowanceReport(signals map[string]string, models []string) (capacity
 	return capacity.Report{Groups: []capacity.Group{group}}, nil
 }
 
+// unknownPlan is the plan of an account whose plan is not named anywhere. It is never guessed.
+const unknownPlan = "unknown"
+
+// claudePlanPattern bounds an operator-supplied plan name before it reaches the snapshot.
+var claudePlanPattern = regexp.MustCompile(`^[a-z0-9 _-]{1,32}$`)
+
+// claudePlan names the credential's plan in weight-table terms. A config override wins; the
+// OAuth profile's rate-limit tier comes next, then its organization type. Only values seen in
+// profile responses are named, and anything else stays unknown.
+func claudePlan(a *coreauth.Auth, overrides map[string]string) string {
+	for _, key := range []string{a.ID, a.FileName} {
+		if plan := strings.Join(strings.Fields(strings.ToLower(overrides[key])), " "); claudePlanPattern.MatchString(plan) {
+			return plan
+		}
+	}
+	tier := strings.ToLower(strings.TrimSpace(metadataString(a, "rate_limit_tier")))
+	switch tier {
+	case "default_claude_pro":
+		return "claude pro"
+	case "default_claude_max_5x":
+		return "claude max"
+	case "default_claude_max_20x":
+		return "claude ultra"
+	}
+	switch strings.ToLower(strings.TrimSpace(metadataString(a, "organization_type"))) {
+	case "claude_pro":
+		return "claude pro"
+	case "claude_max":
+		return "claude max"
+	}
+	return unknownPlan
+}
+
+func metadataString(a *coreauth.Auth, key string) string {
+	value, _ := a.Metadata[key].(string)
+	return value
+}
+
 // claudeAllowance builds the account entry from the credential's last observed headers.
 // Tokens, emails and organisation identifiers never leave it.
 func (h *Handler) claudeAllowance(a *coreauth.Auth) allowanceResult {
 	if len(a.Quota.Signals) == 0 || a.Quota.ObservedAt.IsZero() {
 		return allowanceResult{err: errNoClaudeSignals}
 	}
+	h.mu.Lock()
+	overrides := h.cfg.Routing.Allowances.PlanOverrides
+	h.mu.Unlock()
 	models := modelIDs(registry.GetGlobalRegistry().GetModelsForClient(a.ID))
 	report, err := claudeAllowanceReport(a.Quota.Signals, models)
 	if err != nil {
 		return allowanceResult{err: err}
 	}
-	return allowanceResult{report: report, handled: true, observedAt: a.Quota.ObservedAt.UTC()}
+	plan := claudePlan(a, overrides)
+	report.Groups[0].DisplayName = "Claude " + plan
+	return allowanceResult{report: report, plan: plan, handled: true, observedAt: a.Quota.ObservedAt.UTC()}
 }
 
 func modelIDs(infos []*registry.ModelInfo) []string {
