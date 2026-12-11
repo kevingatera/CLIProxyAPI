@@ -23,6 +23,12 @@ type ClaudeTokenData struct {
 	OrganizationUUID string `json:"organization_uuid"`
 	// OrganizationName is the display name returned by OAuth.
 	OrganizationName string `json:"organization_name"`
+	// OrganizationType and RateLimitTier are the subscription fields of the OAuth profile.
+	OrganizationType string `json:"organization_type"`
+	RateLimitTier    string `json:"rate_limit_tier"`
+	// ProfileResolved reports that the profile lookup succeeded, so empty plan fields
+	// above mean the profile named no plan rather than that the lookup failed.
+	ProfileResolved bool `json:"-"`
 	// Expire is the timestamp of the token expiry.
 	Expire string `json:"expired"`
 }

@@ -139,8 +139,10 @@ type tokenResponse struct {
 	TokenType    string `json:"token_type"`
 	ExpiresIn    int    `json:"expires_in"`
 	Organization struct {
-		UUID string `json:"uuid"`
-		Name string `json:"name"`
+		UUID             string `json:"uuid"`
+		Name             string `json:"name"`
+		OrganizationType string `json:"organization_type"`
+		RateLimitTier    string `json:"rate_limit_tier"`
 	} `json:"organization"`
 	Account struct {
 		UUID         string `json:"uuid"`
@@ -169,6 +171,10 @@ type OAuthProfile struct {
 	Organization struct {
 		UUID string `json:"uuid"`
 		Name string `json:"name"`
+		// OrganizationType and RateLimitTier name the subscription (for example
+		// claude_max and default_claude_max_5x). Both are empty when the profile omits them.
+		OrganizationType string `json:"organization_type"`
+		RateLimitTier    string `json:"rate_limit_tier"`
 	} `json:"organization"`
 }
 
@@ -450,6 +456,8 @@ func (o *ClaudeAuth) ExchangeCodeForTokens(ctx context.Context, code, state stri
 		AccountUUID:      tokenResp.Account.UUID,
 		OrganizationUUID: tokenResp.Organization.UUID,
 		OrganizationName: tokenResp.Organization.Name,
+		OrganizationType: strings.TrimSpace(tokenResp.Organization.OrganizationType),
+		RateLimitTier:    strings.TrimSpace(tokenResp.Organization.RateLimitTier),
 		Expire:           time.Now().Add(time.Duration(tokenResp.ExpiresIn) * time.Second).Format(time.RFC3339),
 	}
 
@@ -468,6 +476,9 @@ func (o *ClaudeAuth) ExchangeCodeForTokens(ctx context.Context, code, state stri
 		if value := strings.TrimSpace(profile.Organization.Name); value != "" {
 			tokenData.OrganizationName = value
 		}
+		tokenData.ProfileResolved = true
+		tokenData.OrganizationType = strings.TrimSpace(profile.Organization.OrganizationType)
+		tokenData.RateLimitTier = strings.TrimSpace(profile.Organization.RateLimitTier)
 	}
 
 	// Create auth bundle.
@@ -587,10 +598,13 @@ func (o *ClaudeAuth) refreshTokensSingleFlight(ctx context.Context, refreshToken
 	if strings.TrimSpace(tokenResp.RefreshToken) == "" {
 		tokenResp.RefreshToken = refreshToken
 	}
+	// The token response may name the plan; it is the fallback when the profile lookup fails.
 	tokenData := &ClaudeTokenData{
-		AccessToken:  tokenResp.AccessToken,
-		RefreshToken: tokenResp.RefreshToken,
-		Expire:       time.Now().Add(time.Duration(tokenResp.ExpiresIn) * time.Second).Format(time.RFC3339),
+		AccessToken:      tokenResp.AccessToken,
+		RefreshToken:     tokenResp.RefreshToken,
+		OrganizationType: strings.TrimSpace(tokenResp.Organization.OrganizationType),
+		RateLimitTier:    strings.TrimSpace(tokenResp.Organization.RateLimitTier),
+		Expire:           time.Now().Add(time.Duration(tokenResp.ExpiresIn) * time.Second).Format(time.RFC3339),
 	}
 	profile, errProfile := o.FetchOAuthProfile(ctx, tokenResp.AccessToken)
 	if errProfile != nil {
@@ -601,6 +615,10 @@ func (o *ClaudeAuth) refreshTokensSingleFlight(ctx context.Context, refreshToken
 	tokenData.AccountUUID = profile.Account.UUID
 	tokenData.OrganizationUUID = profile.Organization.UUID
 	tokenData.OrganizationName = profile.Organization.Name
+	// A successful lookup is authoritative for the plan: a field it omits is cleared, not kept.
+	tokenData.ProfileResolved = true
+	tokenData.OrganizationType = strings.TrimSpace(profile.Organization.OrganizationType)
+	tokenData.RateLimitTier = strings.TrimSpace(profile.Organization.RateLimitTier)
 	return tokenData, nil
 }
 
@@ -622,6 +640,8 @@ func (o *ClaudeAuth) CreateTokenStorage(bundle *ClaudeAuthBundle) *ClaudeTokenSt
 		AccountUUID:      bundle.TokenData.AccountUUID,
 		OrganizationUUID: bundle.TokenData.OrganizationUUID,
 		OrganizationName: bundle.TokenData.OrganizationName,
+		OrganizationType: bundle.TokenData.OrganizationType,
+		RateLimitTier:    bundle.TokenData.RateLimitTier,
 		DeviceIDs:        append([]string(nil), bundle.DeviceIDs...),
 		Expire:           bundle.TokenData.Expire,
 	}
@@ -691,6 +711,21 @@ func (o *ClaudeAuth) UpdateTokenStorage(storage *ClaudeTokenStorage, tokenData *
 	}
 	if tokenData.OrganizationName != "" {
 		storage.OrganizationName = tokenData.OrganizationName
+	}
+	if tokenData.ProfileResolved {
+		storage.OrganizationType = tokenData.OrganizationType
+		storage.RateLimitTier = tokenData.RateLimitTier
+	} else {
+		// Without a profile the token response only fills in what it names. A new organization
+		// type that names no tier drops the tier that belonged to the old one.
+		if tokenData.RateLimitTier != "" {
+			storage.RateLimitTier = tokenData.RateLimitTier
+		} else if tokenData.OrganizationType != "" && storage.OrganizationType != "" && tokenData.OrganizationType != storage.OrganizationType {
+			storage.RateLimitTier = ""
+		}
+		if tokenData.OrganizationType != "" {
+			storage.OrganizationType = tokenData.OrganizationType
+		}
 	}
 	storage.Expire = tokenData.Expire
 }

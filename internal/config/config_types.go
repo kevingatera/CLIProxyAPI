@@ -605,6 +605,12 @@ type AllowancesConfig struct {
 	CollectorKey string `yaml:"collector-key,omitempty" json:"-"`
 	ServiceURL   string `yaml:"service-url,omitempty" json:"-"`
 	ServiceKey   string `yaml:"service-key,omitempty" json:"-"`
+	// PlanOverrides names a Claude credential's plan by auth ID or file name, and wins over its
+	// OAuth profile. The value is the bare tier: pro, max or ultra.
+	PlanOverrides map[string]string `yaml:"plan-overrides,omitempty" json:"-"`
+	// PlanWeights replaces entries of the default plan-weight table (see DefaultPlanWeights).
+	// A key is "<provider> <plan>" and a weight is in Claude Pro accounts.
+	PlanWeights map[string]float64 `yaml:"plan-weights,omitempty" json:"-"`
 }
 
 // RoutingPolicy configures explicit model routing order and fallback behavior.

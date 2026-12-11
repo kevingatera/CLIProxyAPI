@@ -135,5 +135,8 @@ func ParseConfigBytes(data []byte) (*Config, error) {
 	if errValidate := cfg.Routing.UnifiedModels.Validate(); errValidate != nil {
 		return nil, errValidate
 	}
+	if errValidate := cfg.Routing.Allowances.ValidatePlanWeights(); errValidate != nil {
+		return nil, errValidate
+	}
 	return &cfg, nil
 }

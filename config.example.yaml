@@ -224,6 +224,31 @@ routing:
   # Ignored when routing.session-affinity is false.
   session-affinity-rebind-on: "any"
 
+  # Private capacity reporting (see docs/unified-models.md). collector-key also guards
+  # GET /capacity/v1/models, which reports per-model capacity in Claude Pro accounts.
+  # allowances:
+  #   collector-key: ""
+  #   # Claude plan per credential (auth ID or file name): pro, max or ultra. Wins over the OAuth
+  #   # profile; without either the plan stays "unknown" and is never guessed.
+  #   plan-overrides:
+  #     claude-example.json: max
+  #   # Weight of one account of a plan, in Claude Pro accounts. Keys are "<provider> <plan>".
+  #   # Every entry below can be edited; listing a plan here replaces its default.
+  #   # Documented by the vendors: claude max is 5x pro, claude ultra (Max 20x) is 10x pro weekly.
+  #   # GUESS marks a weight with no published multiple.
+  #   plan-weights:
+  #     claude pro: 1
+  #     claude max: 5
+  #     claude ultra: 10
+  #     codex plus: 1                           # GUESS: matches claude pro (same price)
+  #     codex team: 1                           # GUESS: standard Business seat, documented as plus-sized
+  #     codex business: 1                       # GUESS: same
+  #     codex self_serve_business_prolite: 5    # GUESS: weekly-only window, like a Pro tier
+  #     codex prolite: 5                        # GUESS: the 100 dollar Pro tier
+  #     codex pro: 10                           # GUESS: the 200 dollar Pro tier
+  #     codex promax: 20                        # GUESS: the 500 dollar Pro tier
+  #     unknown: 1                              # GUESS: any plan not listed
+
   # When true, unprefixed model requests only use credentials without a prefix (except when prefix == model name).
   force-model-prefix: false
 

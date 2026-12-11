@@ -22,31 +22,46 @@ import (
 
 // CollectAllowances grants only read access to normalized, opaque account balances.
 func (h *Handler) CollectAllowances(c *gin.Context) {
+	if snapshot := h.collectorSnapshot(c); snapshot != nil {
+		c.JSON(http.StatusOK, snapshot)
+	}
+}
+
+// collectorSnapshot answers the collector-key checks shared by every capacity endpoint and returns
+// the cached or freshly collected snapshot. It returns nil once it has written the error response.
+func (h *Handler) collectorSnapshot(c *gin.Context) *capacity.Snapshot {
 	c.Header("Cache-Control", "no-store")
 	h.mu.Lock()
 	key := h.cfg.Routing.Allowances.CollectorKey
 	h.mu.Unlock()
 	if len(key) < 32 {
 		c.Status(http.StatusNotFound)
-		return
+		return nil
 	}
 	header := c.GetHeader("Authorization")
 	want := sha256.Sum256([]byte(key))
 	got := sha256.Sum256([]byte(strings.TrimPrefix(header, "Bearer ")))
 	if !strings.HasPrefix(header, "Bearer ") || subtle.ConstantTimeCompare(want[:], got[:]) != 1 {
 		c.Status(http.StatusUnauthorized)
-		return
+		return nil
 	}
-	if h.authManager == nil {
+	if h.manager() == nil {
 		c.Status(http.StatusServiceUnavailable)
-		return
+		return nil
 	}
 	snapshot, err := h.allowanceSnapshotFor(c.Request.Context())
 	if err != nil {
 		c.Status(http.StatusServiceUnavailable)
-		return
+		return nil
 	}
-	c.JSON(http.StatusOK, snapshot)
+	return snapshot
+}
+
+// manager returns the auth manager under the lock SetAuthManager takes to swap it.
+func (h *Handler) manager() *coreauth.Manager {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.authManager
 }
 
 // allowanceFlight is one collection shared by every caller that misses the cache meanwhile.
@@ -102,7 +117,7 @@ func (h *Handler) runAllowanceFlight(parent context.Context, flight *allowanceFl
 type allowanceJob struct {
 	index int
 	auth  *coreauth.Auth
-	kind  string // "codex", "native" or "plugin"
+	kind  string // "codex", "claude", "native" or "plugin"
 }
 
 type allowanceResult struct {
@@ -110,6 +125,8 @@ type allowanceResult struct {
 	plan    string
 	handled bool
 	err     error
+	// observedAt is when the report was measured, for reports that were not fetched just now.
+	observedAt time.Time
 }
 
 // collectAllowanceSnapshot asks every enabled credential's provider for its allowance. Accounts
@@ -118,11 +135,11 @@ func (h *Handler) collectAllowanceSnapshot(ctx context.Context) *capacity.Snapsh
 	now := time.Now().UTC()
 	snapshot := capacity.Snapshot{Version: capacity.Version, GeneratedAt: now, ExpiresAt: now.Add(10 * time.Minute), Accounts: []capacity.Account{}}
 	h.mu.Lock()
-	host := h.pluginHost
+	host, manager := h.pluginHost, h.authManager
 	h.mu.Unlock()
 	groups := map[string]int{}
 	var jobs []allowanceJob
-	for _, a := range h.authManager.List() {
+	for _, a := range manager.List() {
 		if a == nil || a.Disabled {
 			continue
 		}
@@ -143,6 +160,10 @@ func (h *Handler) collectAllowanceSnapshot(ctx context.Context) *capacity.Snapsh
 			job.kind = "codex"
 			account.Provider = "codex"
 			account.Source = codexAllowanceSource
+		case isClaudeAllowanceAuth(a):
+			job.kind = "claude"
+			account.Provider = "claude"
+			account.Source = claudeAllowanceSource
 		case provider != "":
 			job.kind = "native"
 			account.Provider = provider
@@ -222,6 +243,10 @@ func (h *Handler) collectAllowanceSnapshot(ctx context.Context) *capacity.Snapsh
 			if result.plan != "" {
 				account.Plan = result.plan
 			}
+			if !result.observedAt.IsZero() {
+				account.ObservedAt = result.observedAt
+				account.ExpiresAt = result.observedAt.Add(claudeAllowanceTTL)
+			}
 		}
 		kept = append(kept, validAllowanceAccount(account, snapshot, now))
 	}
@@ -235,6 +260,9 @@ func (h *Handler) probeAllowance(ctx context.Context, host *pluginhost.Host, job
 	if job.kind == "codex" {
 		report, plan, err := h.fetchCodexAllowance(ctx, a)
 		return allowanceResult{report: report, plan: plan, handled: true, err: err}
+	}
+	if job.kind == "claude" {
+		return h.claudeAllowance(a)
 	}
 	var report pluginapi.QuotaFetchResponse
 	var err error
@@ -279,16 +307,16 @@ func validAllowanceAccount(account capacity.Account, snapshot capacity.Snapshot,
 // Credentials it does not cover are left for the native refresh.
 func (h *Handler) refreshAllowanceService(ctx context.Context) {
 	h.mu.Lock()
-	cfg := h.cfg.Routing.Allowances
+	cfg, manager := h.cfg.Routing.Allowances, h.authManager
 	h.mu.Unlock()
-	if cfg.ServiceURL == "" || len(cfg.ServiceKey) < 32 || h.authManager == nil {
+	if cfg.ServiceURL == "" || len(cfg.ServiceKey) < 32 || manager == nil {
 		return
 	}
 	snapshot, err := capacity.Fetch(ctx, &http.Client{}, cfg.ServiceURL, cfg.ServiceKey)
 	if err != nil {
 		return
 	}
-	observeAllowanceSnapshot(h.authManager, snapshot, time.Now())
+	observeAllowanceSnapshot(manager, snapshot, time.Now())
 }
 
 func observeAllowanceSnapshot(manager *coreauth.Manager, snapshot capacity.Snapshot, now time.Time) {
@@ -314,9 +342,9 @@ func observeAllowanceSnapshot(manager *coreauth.Manager, snapshot capacity.Snaps
 			continue
 		}
 		for _, index := range account.CredentialIndexes {
-			// Codex routing keeps its own live usage observations; this collector's Codex
-			// report, up to ten minutes old, must not replace them.
-			if a := byIndex[index]; a != nil && account.Source != codexAllowanceSource {
+			// Codex and Claude routing keep their own live observations; this collector's
+			// own reports, minutes old by the time they come back, must not replace them.
+			if a := byIndex[index]; a != nil && account.Source != codexAllowanceSource && account.Source != claudeAllowanceSource {
 				manager.ObserveUnifiedQuotaUntil(a.ID, report, account.ObservedAt, expires)
 			}
 		}

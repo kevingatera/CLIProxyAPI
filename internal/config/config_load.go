@@ -350,6 +350,9 @@ func LoadConfigOptional(configFile string, optional bool) (*Config, error) {
 	if err := cfg.Routing.UnifiedModels.Validate(); err != nil {
 		return nil, err
 	}
+	if err := cfg.Routing.Allowances.ValidatePlanWeights(); err != nil {
+		return nil, err
+	}
 	// Normalize global OAuth model settings.
 	cfg.SanitizeOAuthSettings()
 	// Normalize routing policy fields.

@@ -34,7 +34,7 @@ func collectAllowancesForTest(t *testing.T, manager *coreauth.Manager) capacity.
 	if w.Code != http.StatusOK {
 		t.Fatalf("status %d", w.Code)
 	}
-	for _, secret := range []string{"synthetic-access-token", "synthetic-account-id", "person@example.com"} {
+	for _, secret := range []string{"synthetic-access-token", "synthetic-account-id", "person@example.com", "synthetic-account-uuid", "synthetic-org-uuid", "Synthetic Org"} {
 		if strings.Contains(w.Body.String(), secret) {
 			t.Fatalf("collector output leaked %q", secret)
 		}
@@ -115,13 +115,14 @@ func TestCollectAllowancesReportsCodexWindows(t *testing.T) {
 	if team.Status != "ok" || len(team.Report.Groups) != 1 || team.Report.Groups[0].DisplayName != "Codex team" {
 		t.Fatalf("team report: %+v", team)
 	}
-	buckets := team.Report.Groups[0].Buckets
-	if len(buckets) != 2 || buckets[0].Window != "fiveHour" || buckets[0].RemainingFraction != 0.75 || buckets[0].Scope != "account" ||
-		buckets[0].ResetTime != reset5h.Format(time.RFC3339) || buckets[1].Window != "weekly" || buckets[1].RemainingFraction != 0 {
+	buckets := bucketsByWindow(t, team.Report.Groups[0].Buckets)
+	fiveHour, weekly := buckets["fiveHour"], buckets["weekly"]
+	if len(buckets) != 2 || fiveHour.RemainingFraction != 0.75 || fiveHour.Scope != "account" ||
+		fiveHour.ResetTime != reset5h.Format(time.RFC3339) || weekly.RemainingFraction != 0 {
 		t.Fatalf("team buckets: %+v", buckets)
 	}
-	plus := byPlan["plus"].Report.Groups[0].Buckets
-	if len(plus) != 1 || plus[0].Window != "weekly" || plus[0].RemainingFraction != 0.4 || plus[0].ResetTime != resetWeek.Format(time.RFC3339) {
+	plus := bucketsByWindow(t, byPlan["plus"].Report.Groups[0].Buckets)
+	if len(plus) != 1 || plus["weekly"].RemainingFraction != 0.4 || plus["weekly"].ResetTime != resetWeek.Format(time.RFC3339) {
 		t.Fatalf("plus buckets: %+v", plus)
 	}
 }
