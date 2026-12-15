@@ -430,8 +430,8 @@ func (m *Manager) UnifiedRoutes(model string, now time.Time) []UnifiedRouteStatu
 			}
 		}
 		codexObserved := false
-		if !snapshot.fresh(now) && isCodexQuotaAuth(a) {
-			state, remaining, reset := codexUnifiedQuota(a.Quota, now)
+		if passive := passiveQuotaSnapshotOf(a, now); !snapshot.fresh(now) && (isCodexQuotaAuth(a) || isClaudeQuotaAuth(a)) {
+			state, remaining, reset := snapshotUnifiedQuota(passive, now)
 			switch state {
 			case quotaExhausted:
 				zero := 0.0
@@ -452,7 +452,7 @@ func (m *Manager) UnifiedRoutes(model string, now time.Time) []UnifiedRouteStatu
 				status.ResetTime = reset.Format(time.RFC3339Nano)
 				codexObserved = true
 				if status.Eligible {
-					status.Reason = "fresh codex usage; plan and capacity ranked"
+					status.Reason = "fresh " + strings.ToLower(a.Provider) + " usage; plan and capacity ranked"
 				}
 			}
 			if state != quotaUnknown {

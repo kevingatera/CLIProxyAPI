@@ -57,6 +57,11 @@ creates a private timestamped backup, and preserves the rest of the document.
    Codex credentials are ranked from their usage observations (response headers,
    plus background wham/usage probes when the quota-aware strategy is active), so
    equal-priority Codex accounts are balanced by remaining headroom, not credential ID order.
+   Claude credentials are ranked the same way from their `anthropic-ratelimit-unified-*`
+   response headers (five-hour and seven-day windows). Claude has no usage probe, so an
+   observation counts for 30 minutes and a window whose reset has passed is unknown.
+   These windows only rank Claude credentials; exclusion stays with the Claude cooldowns,
+   which know when a rejection covers one model family or overage only.
 5. Compare binding-window headroom adjusted for observed allowance depletion and
    time until reset. Scores are grouped into 5% bands to reduce trivial switches.
 6. Use stable credential ordering for ties. Retry a different eligible route for
