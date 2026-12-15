@@ -24,16 +24,19 @@ const (
 	// codexCLIUserAgent makes the usage endpoint answer with the shape it returns to the codex CLI.
 	codexCLIUserAgent = "codex_cli_rs/0.76.0 (Debian 13.0.0; x86_64) WindowsTerminal"
 
-	quotaRefreshInterval   = 60 * time.Second
-	quotaMaxStaleness      = 5 * time.Minute
-	quotaRefreshTick       = 15 * time.Second
-	quotaRefreshBackoff    = 30 * time.Second
-	quotaRefreshBackoffMax = 10 * time.Minute
-	quotaMaxConcurrent     = 4
-	quotaTrackedTTL        = 30 * time.Minute
-	quotaMaxTracked        = 4096
-	quotaShortlistRatio    = 0.95
-	quotaUsageBodyLimit    = 512 * 1024
+	quotaRefreshInterval = 60 * time.Second
+	quotaMaxStaleness    = 5 * time.Minute
+	// Claude has no usage probe; its headers carry absolute resets, so a passive
+	// observation stays useful longer than a Codex one.
+	claudeQuotaMaxStaleness = 30 * time.Minute
+	quotaRefreshTick        = 15 * time.Second
+	quotaRefreshBackoff     = 30 * time.Second
+	quotaRefreshBackoffMax  = 10 * time.Minute
+	quotaMaxConcurrent      = 4
+	quotaTrackedTTL         = 30 * time.Minute
+	quotaMaxTracked         = 4096
+	quotaShortlistRatio     = 0.95
+	quotaUsageBodyLimit     = 512 * 1024
 )
 
 // Passive observation names, as upstream stores them in Auth.Quota.Signals
@@ -144,11 +147,11 @@ func (s *QuotaAwareSelector) clock() time.Time {
 	return time.Now()
 }
 
-// Pick selects a Codex credential from passive observations only.
+// Pick selects a Codex or Claude credential from passive observations only.
 func (s *QuotaAwareSelector) Pick(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, auths []*Auth) (*Auth, error) {
-	// The Manager selects with "mixed" for every Execute, so Codex candidates
-	// must be ranked on that path too.
-	if provider != "codex" && provider != "mixed" {
+	// The Manager selects with "mixed" for every Execute, so Codex and Claude
+	// candidates must be ranked on that path too.
+	if provider != "codex" && provider != "claude" && provider != "mixed" {
 		return s.rr.Pick(ctx, provider, model, opts, auths)
 	}
 	// The unified plan has already checked eligibility for this pinned free route.
@@ -175,20 +178,26 @@ func (s *QuotaAwareSelector) Pick(ctx context.Context, provider, model string, o
 
 	s.mu.Lock()
 	for _, a := range available {
-		if !isCodexQuotaAuth(a) {
-			// Non-Codex credentials in a mixed pool have no quota to rank. They are
-			// unknown, so they share the shortlist with the best known Codex ones.
+		var snapshot *codexUsageSnapshot
+		switch {
+		case isCodexQuotaAuth(a):
+			entry := s.trackLocked(a, now)
+			if entry != nil {
+				entry.needsProbe = !observedWithin(a.Quota, now, quotaRefreshInterval)
+				if entry.needsProbe && !entry.fetching && !now.Before(entry.nextAttempt) {
+					needProbe = true
+				}
+			}
+			snapshot = codexSnapshotOf(a.Quota, now)
+		case isClaudeQuotaAuth(a):
+			snapshot = claudeSnapshotOf(a.Quota, now)
+		default:
+			// Other credentials in a mixed pool have no quota to rank. They are
+			// unknown, so they share the shortlist with the best known ones.
 			unknown = append(unknown, a)
 			continue
 		}
-		entry := s.trackLocked(a, now)
-		if entry != nil {
-			entry.needsProbe = !observedWithin(a.Quota, now, quotaRefreshInterval)
-			if entry.needsProbe && !entry.fetching && !now.Before(entry.nextAttempt) {
-				needProbe = true
-			}
-		}
-		state, score, next := classifyCodexSnapshot(codexSnapshotOf(a.Quota, now), now)
+		state, score, next := classifyCodexSnapshot(snapshot, now)
 		switch state {
 		case quotaExhausted:
 			if !next.IsZero() && (earliest.IsZero() || next.Before(earliest)) {
@@ -207,7 +216,7 @@ func (s *QuotaAwareSelector) Pick(ctx context.Context, provider, model string, o
 
 	if len(known) == 0 && len(unknown) == 0 {
 		if earliest.IsZero() {
-			return nil, &Error{Code: "auth_unavailable", Message: "all codex credentials report an exhausted usage limit", HTTPStatus: http.StatusTooManyRequests}
+			return nil, &Error{Code: "auth_unavailable", Message: "all " + quotaProviderLabel(provider) + " credentials report an exhausted usage limit", HTTPStatus: http.StatusTooManyRequests}
 		}
 		return nil, newModelCooldownError(model, provider, earliest.Sub(now))
 	}
@@ -471,6 +480,61 @@ func codexSnapshotOf(q QuotaState, now time.Time) *codexUsageSnapshot {
 	}
 }
 
+// Claude passive observation names, from the anthropic-ratelimit-unified-* response headers.
+const (
+	claudeSignalPrefix = "Anthropic-Ratelimit-Unified-"
+	claudeSignalStatus = claudeSignalPrefix + "Status"
+)
+
+// claudeSnapshotOf maps Claude's unified rate-limit headers onto the Codex window shape:
+// the five-hour window as primary and the seven-day window as secondary. Utilization is a
+// fraction of the window. A rejected status marks the snapshot exhausted.
+func claudeSnapshotOf(q QuotaState, now time.Time) *codexUsageSnapshot {
+	if q.ObservedAt.IsZero() || len(q.Signals) == 0 || now.Sub(q.ObservedAt) > claudeQuotaMaxStaleness {
+		return nil
+	}
+	snap := &codexUsageSnapshot{
+		allowed:         !strings.EqualFold(strings.TrimSpace(q.Signals[claudeSignalStatus]), "rejected"),
+		primaryWindow:   claudeSignalWindow(q.Signals, claudeSignalPrefix+"5h-"),
+		secondaryWindow: claudeSignalWindow(q.Signals, claudeSignalPrefix+"7d-"),
+	}
+	if !snap.primaryWindow.hasUsedPercent && !snap.secondaryWindow.hasUsedPercent && snap.allowed {
+		return nil
+	}
+	return snap
+}
+
+func claudeSignalWindow(signals map[string]string, prefix string) codexUsageWindow {
+	var w codexUsageWindow
+	if f, err := strconv.ParseFloat(strings.TrimSpace(signals[prefix+"Utilization"]), 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+		w.usedPercent = f * 100
+		w.hasUsedPercent = true
+	}
+	if sec, err := strconv.ParseInt(strings.TrimSpace(signals[prefix+"Reset"]), 10, 64); err == nil && sec > 0 {
+		w.resetAt = time.Unix(sec, 0)
+	}
+	return w
+}
+
+// passiveQuotaSnapshotOf returns the passive usage snapshot for credentials whose
+// responses carry usage windows, or nil for every other credential.
+func passiveQuotaSnapshotOf(a *Auth, now time.Time) *codexUsageSnapshot {
+	switch {
+	case isCodexQuotaAuth(a):
+		return codexSnapshotOf(a.Quota, now)
+	case isClaudeQuotaAuth(a):
+		return claudeSnapshotOf(a.Quota, now)
+	}
+	return nil
+}
+
+func quotaProviderLabel(provider string) string {
+	if provider == "mixed" || provider == "" {
+		return "ranked"
+	}
+	return provider
+}
+
 func signalBool(signals map[string]string, name string, fallback bool) bool {
 	v, err := strconv.ParseBool(strings.TrimSpace(signals[name]))
 	if err != nil {
@@ -562,7 +626,11 @@ func classifyCodexSnapshot(snapshot *codexUsageSnapshot, now time.Time) (quotaSt
 // For quotaKnown it returns the binding remaining fraction over live windows and the
 // binding window's reset. For quotaExhausted it returns the nearest reset.
 func codexUnifiedQuota(q QuotaState, now time.Time) (quotaState, float64, time.Time) {
-	snap := codexSnapshotOf(q, now)
+	return snapshotUnifiedQuota(codexSnapshotOf(q, now), now)
+}
+
+// snapshotUnifiedQuota derives unified-route quota from any passive usage snapshot.
+func snapshotUnifiedQuota(snap *codexUsageSnapshot, now time.Time) (quotaState, float64, time.Time) {
 	state, _, next := classifyCodexSnapshot(snap, now)
 	switch state {
 	case quotaExhausted:
