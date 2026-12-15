@@ -72,18 +72,41 @@ func TestQuotaAwareClaudeBalancesSimilarHeadroom(t *testing.T) {
 	}
 }
 
-// A rejected account stays out while its window is live.
-func TestQuotaAwareClaudeSkipsRejected(t *testing.T) {
+// A full window ranks last but is never excluded here: Claude rejections can be model,
+// overage or family specific, and the Claude cooldown path owns exclusion.
+func TestQuotaAwareClaudeFullWindowRanksLast(t *testing.T) {
 	clock := &quotaTestClock{now: time.Unix(1_800_000_000, 0)}
 	s := newQuotaTestSelector(clock, nil)
 	now := clock.Now()
-	auths := []*Auth{
-		observed(claudeAuth("spent"), now, claudeSignals("rejected", 1, now.Add(2*time.Hour), .70, now.Add(5*24*time.Hour))),
-		observed(claudeAuth("ok"), now, claudeSignals("allowed", .90, now.Add(2*time.Hour), .90, now.Add(5*24*time.Hour))),
+	spent := observed(claudeAuth("spent"), now, claudeSignals("rejected", 1, now.Add(2*time.Hour), .70, now.Add(5*24*time.Hour)))
+	ok := observed(claudeAuth("ok"), now, claudeSignals("allowed", .50, now.Add(2*time.Hour), .50, now.Add(5*24*time.Hour)))
+	counts := claudePickCounts(t, s, "claude", []*Auth{spent, ok}, 6)
+	if counts["ok"] != 6 {
+		t.Fatalf("picks = %v, want the account with headroom", counts)
 	}
-	counts := claudePickCounts(t, s, "claude", auths, 6)
-	if counts["spent"] != 0 {
-		t.Fatalf("picks = %v, want the rejected account skipped", counts)
+	alone := claudePickCounts(t, s, "claude", []*Auth{spent}, 1)
+	if alone["spent"] != 1 {
+		t.Fatalf("picks = %v, want a full window still served when it is the only account", alone)
+	}
+}
+
+// A family-only rejection (Sonnet weekly cap) sets the top-level status to rejected while
+// the shared windows stay allowed. Other models on that account must still be served.
+func TestQuotaAwareClaudeFamilyRejectionDoesNotBlockAccount(t *testing.T) {
+	clock := &quotaTestClock{now: time.Unix(1_800_000_000, 0)}
+	s := newQuotaTestSelector(clock, nil)
+	now := clock.Now()
+	signals := func() map[string]string {
+		m := claudeSignals("rejected", .30, now.Add(3*time.Hour), .40, now.Add(5*24*time.Hour))
+		m["Anthropic-Ratelimit-Unified-5h-Status"] = "allowed"
+		m["Anthropic-Ratelimit-Unified-7d-Status"] = "allowed"
+		m["Anthropic-Ratelimit-Unified-7d_sonnet-Status"] = "rejected"
+		return m
+	}
+	auths := []*Auth{observed(claudeAuth("a"), now, signals()), observed(claudeAuth("b"), now, signals())}
+	counts := claudePickCounts(t, s, "claude", auths, 4)
+	if counts["a"]+counts["b"] != 4 {
+		t.Fatalf("picks = %v, want opus served", counts)
 	}
 }
 

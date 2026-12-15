@@ -480,25 +480,27 @@ func codexSnapshotOf(q QuotaState, now time.Time) *codexUsageSnapshot {
 	}
 }
 
-// Claude passive observation names, from the anthropic-ratelimit-unified-* response headers.
-const (
-	claudeSignalPrefix = "Anthropic-Ratelimit-Unified-"
-	claudeSignalStatus = claudeSignalPrefix + "Status"
-)
+// claudeSignalPrefix names Claude's anthropic-ratelimit-unified-* response headers.
+const claudeSignalPrefix = "Anthropic-Ratelimit-Unified-"
+
+// claudeRankFloorPercent keeps a full Claude window rankable. Claude rejections can be
+// model-, overage- or family-specific and are cleared by recovery probes, which the Claude
+// cooldown path already models per model, so this snapshot only ranks and never excludes.
+const claudeRankFloorPercent = 99
 
 // claudeSnapshotOf maps Claude's unified rate-limit headers onto the Codex window shape:
 // the five-hour window as primary and the seven-day window as secondary. Utilization is a
-// fraction of the window. A rejected status marks the snapshot exhausted.
+// fraction of the window. Exhaustion is left to the Claude cooldown path.
 func claudeSnapshotOf(q QuotaState, now time.Time) *codexUsageSnapshot {
 	if q.ObservedAt.IsZero() || len(q.Signals) == 0 || now.Sub(q.ObservedAt) > claudeQuotaMaxStaleness {
 		return nil
 	}
 	snap := &codexUsageSnapshot{
-		allowed:         !strings.EqualFold(strings.TrimSpace(q.Signals[claudeSignalStatus]), "rejected"),
+		allowed:         true,
 		primaryWindow:   claudeSignalWindow(q.Signals, claudeSignalPrefix+"5h-"),
 		secondaryWindow: claudeSignalWindow(q.Signals, claudeSignalPrefix+"7d-"),
 	}
-	if !snap.primaryWindow.hasUsedPercent && !snap.secondaryWindow.hasUsedPercent && snap.allowed {
+	if !snap.primaryWindow.hasUsedPercent && !snap.secondaryWindow.hasUsedPercent {
 		return nil
 	}
 	return snap
@@ -507,7 +509,7 @@ func claudeSnapshotOf(q QuotaState, now time.Time) *codexUsageSnapshot {
 func claudeSignalWindow(signals map[string]string, prefix string) codexUsageWindow {
 	var w codexUsageWindow
 	if f, err := strconv.ParseFloat(strings.TrimSpace(signals[prefix+"Utilization"]), 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
-		w.usedPercent = f * 100
+		w.usedPercent = min(max(f*100, 0), claudeRankFloorPercent)
 		w.hasUsedPercent = true
 	}
 	if sec, err := strconv.ParseInt(strings.TrimSpace(signals[prefix+"Reset"]), 10, 64); err == nil && sec > 0 {
