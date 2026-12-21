@@ -190,24 +190,24 @@ func TestPublishCatalogBytesReappliesLocalPatches(t *testing.T) {
 	}
 }
 
-func TestKeepEmbeddedClaudeModelsSurvivesRemoteRefresh(t *testing.T) {
-	embedded := []byte(`{"claude":[{"id":"claude-opus-5-5","display_name":"embedded 5.5"},{"id":"claude-opus-5-6","display_name":"embedded 5.6"}]}`)
+func TestApplyLocalModelPatchesAddsMissingClaudeModels(t *testing.T) {
 	catalog := &staticModelsJSON{Claude: []*ModelInfo{{ID: "claude-opus-5-5", DisplayName: "remote 5.5"}}}
+	patches := &localModelPatchFile{ClaudeAdd: []*ModelInfo{
+		{ID: "claude-opus-5-5", DisplayName: "local 5.5"},
+		{ID: "claude-opus-5-6", DisplayName: "local 5.6"},
+	}}
 
-	keepEmbeddedClaudeModels(catalog, embedded)
-
-	if len(catalog.Claude) != 2 {
-		t.Fatalf("claude models = %d, want 2", len(catalog.Claude))
+	if err := applyLocalModelPatches(catalog, patches); err != nil {
+		t.Fatalf("applyLocalModelPatches: %v", err)
 	}
-	if catalog.Claude[0].DisplayName != "remote 5.5" {
-		t.Fatalf("remote entry replaced: %q", catalog.Claude[0].DisplayName)
-	}
-	if catalog.Claude[1].ID != "claude-opus-5-6" {
-		t.Fatalf("embedded-only model missing, got %q", catalog.Claude[1].ID)
+	if len(catalog.Claude) != 2 || catalog.Claude[0].DisplayName != "remote 5.5" || catalog.Claude[1].ID != "claude-opus-5-6" {
+		t.Fatalf("claude = %+v, want remote 5.5 kept and local 5.6 added", catalog.Claude)
 	}
 }
 
-func TestPublishCatalogKeepsEmbeddedClaudeModels(t *testing.T) {
+// The build replaces models.json with upstream's, so the embedded models.local.json
+// alone must make the 5.6 models appear after a remote refresh that lacks them.
+func TestPublishCatalogAddsLocalClaudeModels(t *testing.T) {
 	old := getModels()
 	t.Cleanup(func() {
 		modelsCatalogStore.mu.Lock()
@@ -220,7 +220,7 @@ func TestPublishCatalogKeepsEmbeddedClaudeModels(t *testing.T) {
 	}
 	var claude []any
 	for _, m := range remote["claude"].([]any) {
-		if m.(map[string]any)["id"] != "claude-opus-5-6" {
+		if id := m.(map[string]any)["id"]; id != "claude-opus-5-6" && id != "claude-sonnet-5-6" {
 			claude = append(claude, m)
 		}
 	}
@@ -232,10 +232,11 @@ func TestPublishCatalogKeepsEmbeddedClaudeModels(t *testing.T) {
 	if _, err := publishCatalogBytes(data); err != nil {
 		t.Fatalf("publishCatalogBytes: %v", err)
 	}
+	found := map[string]bool{}
 	for _, m := range GetClaudeModels() {
-		if m.ID == "claude-opus-5-6" {
-			return
-		}
+		found[m.ID] = true
 	}
-	t.Fatal("claude-opus-5-6 dropped by a remote catalog that lacks it")
+	if !found["claude-opus-5-6"] || !found["claude-sonnet-5-6"] {
+		t.Fatalf("5.6 models missing after refresh: %v", found)
+	}
 }
