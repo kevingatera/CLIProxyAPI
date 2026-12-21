@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -187,4 +188,54 @@ func TestPublishCatalogBytesReappliesLocalPatches(t *testing.T) {
 	if len(got) != 1 || got[0].ContextLength != 262144 || got[0].Thinking == nil || got[0].Thinking.ZeroAllowed {
 		t.Fatalf("remote refresh dropped local patches: %+v", got)
 	}
+}
+
+func TestKeepEmbeddedClaudeModelsSurvivesRemoteRefresh(t *testing.T) {
+	embedded := []byte(`{"claude":[{"id":"claude-opus-5-5","display_name":"embedded 5.5"},{"id":"claude-opus-5-6","display_name":"embedded 5.6"}]}`)
+	catalog := &staticModelsJSON{Claude: []*ModelInfo{{ID: "claude-opus-5-5", DisplayName: "remote 5.5"}}}
+
+	keepEmbeddedClaudeModels(catalog, embedded)
+
+	if len(catalog.Claude) != 2 {
+		t.Fatalf("claude models = %d, want 2", len(catalog.Claude))
+	}
+	if catalog.Claude[0].DisplayName != "remote 5.5" {
+		t.Fatalf("remote entry replaced: %q", catalog.Claude[0].DisplayName)
+	}
+	if catalog.Claude[1].ID != "claude-opus-5-6" {
+		t.Fatalf("embedded-only model missing, got %q", catalog.Claude[1].ID)
+	}
+}
+
+func TestPublishCatalogKeepsEmbeddedClaudeModels(t *testing.T) {
+	old := getModels()
+	t.Cleanup(func() {
+		modelsCatalogStore.mu.Lock()
+		modelsCatalogStore.data = old
+		modelsCatalogStore.mu.Unlock()
+	})
+	var remote map[string]any
+	if err := json.Unmarshal(embeddedModelsJSON, &remote); err != nil {
+		t.Fatal(err)
+	}
+	var claude []any
+	for _, m := range remote["claude"].([]any) {
+		if m.(map[string]any)["id"] != "claude-opus-5-6" {
+			claude = append(claude, m)
+		}
+	}
+	remote["claude"] = claude
+	data, err := json.Marshal(remote)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := publishCatalogBytes(data); err != nil {
+		t.Fatalf("publishCatalogBytes: %v", err)
+	}
+	for _, m := range GetClaudeModels() {
+		if m.ID == "claude-opus-5-6" {
+			return
+		}
+	}
+	t.Fatal("claude-opus-5-6 dropped by a remote catalog that lacks it")
 }
