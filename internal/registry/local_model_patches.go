@@ -22,6 +22,10 @@ type localModelPatchFile struct {
 	Source  string            `json:"source"`
 	Checked string            `json:"checked"`
 	Kimi    []localModelPatch `json:"kimi"`
+	// ClaudeAdd lists whole Claude entries the upstream catalog does not have yet.
+	// CI replaces models.json with upstream's before every build, so models this
+	// fork must serve before upstream lists them live here instead.
+	ClaudeAdd []*ModelInfo `json:"claude_add"`
 }
 
 // localModelPatch uses pointers so an absent field is distinct from an explicit zero value.
@@ -49,7 +53,6 @@ func loadLocalModelPatches() (*localModelPatchFile, error) {
 // catalog. It runs on startup and on every remote refresh, because a refresh replaces
 // the whole catalog. On failure the catalog keeps its upstream values.
 func applyEmbeddedLocalModelPatches(catalog *staticModelsJSON) {
-	keepEmbeddedClaudeModels(catalog, embeddedModelsJSON)
 	patches, err := loadLocalModelPatches()
 	if err == nil {
 		err = applyLocalModelPatches(catalog, patches)
@@ -68,6 +71,7 @@ func applyLocalModelPatches(catalog *staticModelsJSON, patches *localModelPatchF
 	}
 	candidate := *catalog
 	candidate.Kimi = kimi
+	candidate.Claude = addMissingModels(catalog.Claude, patches.ClaudeAdd)
 	if err := validateModelsCatalog(&candidate); err != nil {
 		return err
 	}
@@ -120,34 +124,28 @@ func patchModelInfos(models []*ModelInfo, patches []localModelPatch) ([]*ModelIn
 	return out, nil
 }
 
-// keepEmbeddedClaudeModels adds Claude entries from the embedded catalog that the
-// loaded catalog lacks. Claude Code offers a new Anthropic model on release day,
-// before the upstream remote catalog lists it, and a remote refresh would otherwise
-// drop the entry this build added. An entry present in the loaded catalog wins.
-func keepEmbeddedClaudeModels(catalog *staticModelsJSON, embedded []byte) {
-	if catalog == nil || len(embedded) == 0 {
-		return
+// addMissingModels appends clones of additions whose ID the catalog lacks. Claude
+// Code offers a new Anthropic model on release day, before the upstream catalog
+// lists it. Once upstream has the model, its entry wins.
+func addMissingModels(models, additions []*ModelInfo) []*ModelInfo {
+	if len(additions) == 0 {
+		return models
 	}
-	var parsed struct {
-		Claude []*ModelInfo `json:"claude"`
-	}
-	if err := json.Unmarshal(embedded, &parsed); err != nil {
-		log.Warnf("registry: skipping embedded Claude models: %v", err)
-		return
-	}
-	present := make(map[string]struct{}, len(catalog.Claude))
-	for _, model := range catalog.Claude {
+	present := make(map[string]struct{}, len(models))
+	for _, model := range models {
 		if model != nil {
 			present[strings.TrimSpace(model.ID)] = struct{}{}
 		}
 	}
-	for _, model := range parsed.Claude {
+	out := append([]*ModelInfo(nil), models...)
+	for _, model := range additions {
 		if model == nil {
 			continue
 		}
 		if _, ok := present[strings.TrimSpace(model.ID)]; ok {
 			continue
 		}
-		catalog.Claude = append(catalog.Claude, model)
+		out = append(out, cloneModelInfo(model))
 	}
+	return out
 }
