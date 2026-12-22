@@ -2,6 +2,7 @@ package executor
 
 import (
 	"bytes"
+	"context"
 	"net/http"
 	"sort"
 	"strconv"
@@ -29,6 +30,27 @@ func newCodexIncompleteStreamError() codexIncompleteStreamError {
 
 func (codexIncompleteStreamError) IsRequestScoped() bool {
 	return true
+}
+
+// Outcomes of a Codex stream that ended without a terminal event.
+const (
+	// The attempt fails before anything reached the client. The error stays request-scoped: a
+	// request that makes upstream cut the stream tends to do so on every credential (#3055).
+	codexStreamCutBeforeOutput = "failed the attempt, no output had reached the client"
+	codexStreamCutToolTurn     = "finished the turn after its complete tool call"
+	codexStreamCutClientError  = "sent the error to the client after partial output"
+	codexStreamCutNoPayload    = "ended the stream, no payload had been produced"
+)
+
+// logCodexStreamCut records one stream that upstream ended before response.completed, so these
+// can be found and counted. It logs the stream's shape and the read error, never its content.
+func logCodexStreamCut(ctx context.Context, outcome string, progress *helps.CodexStreamProgress, errRead error, started time.Time) {
+	upstreamEnd := "clean close"
+	if errRead != nil {
+		upstreamEnd = "read error: " + errRead.Error()
+	}
+	helps.LogWithRequestID(ctx).Warnf("codex stream cut: upstream ended before response.completed | outcome=%s | upstream_end=%s | %s | elapsed=%s",
+		outcome, upstreamEnd, progress.Summary(), time.Since(started).Truncate(time.Millisecond))
 }
 
 type codexEmptyIncompleteStreamError struct {
