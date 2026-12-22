@@ -580,8 +580,12 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 			// recorded as a failure above and in the warning below.
 			logCodexStreamCut(ctx, codexStreamCutToolTurn, progress, errScan, streamStart)
 			completed := progress.SynthesizeCompleted()
+			patched := patchCodexCompletedOutput(completed, outputItemsByIndex, outputItemsFallback)
+			// The finished items are real upstream output, so the next turn can replay their
+			// reasoning exactly as after a normal completion.
+			cacheCodexReasoningReplayFromCompleted(replayScope, patched)
 			if !preserveNativeOutput {
-				completed = patchCodexCompletedOutput(completed, outputItemsByIndex, outputItemsFallback)
+				completed = patched
 			}
 			translatedLine := append([]byte("data: "), completed...)
 			chunks := helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, originalPayload, body, translatedLine, &param, claudeInputTokens)
