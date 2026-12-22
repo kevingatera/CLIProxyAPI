@@ -404,6 +404,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 				return nil, ctx.Err()
 			}
 			if len(bufferedChunks) == 0 && len(initialChunks) == 0 {
+				logCodexStreamCut(ctx, codexStreamCutNoPayload, progress, nil, streamStart)
 				emptyErr := statusErr{code: http.StatusBadGateway, msg: "upstream stream closed before first payload"}
 				helps.RecordAPIResponseError(ctx, e.cfg, emptyErr)
 				reporter.PublishFailure(ctx, emptyErr)
@@ -579,14 +580,11 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 			// the client's agent run, so close the turn from what upstream did send. The cut stays
 			// recorded as a failure above and in the warning below.
 			logCodexStreamCut(ctx, codexStreamCutToolTurn, progress, errScan, streamStart)
-			completed := progress.SynthesizeCompleted()
-			patched := patchCodexCompletedOutput(completed, outputItemsByIndex, outputItemsFallback)
-			// The finished items are real upstream output, so the next turn can replay their
-			// reasoning exactly as after a normal completion.
-			cacheCodexReasoningReplayFromCompleted(replayScope, patched)
-			if !preserveNativeOutput {
-				completed = patched
-			}
+			// The synthesized event starts with an empty output, so filling it only restores the
+			// items upstream already sent; this holds for native-output requests too. Those items
+			// are real upstream output, so the next turn replays their reasoning as usual.
+			completed := patchCodexCompletedOutput(progress.SynthesizeCompleted(), outputItemsByIndex, outputItemsFallback)
+			cacheCodexReasoningReplayFromCompleted(replayScope, completed)
 			translatedLine := append([]byte("data: "), completed...)
 			chunks := helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, originalPayload, body, translatedLine, &param, claudeInputTokens)
 			for i := range chunks {
