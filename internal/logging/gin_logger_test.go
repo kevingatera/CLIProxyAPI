@@ -1,6 +1,7 @@
 package logging
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -8,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	log "github.com/sirupsen/logrus"
 	logtest "github.com/sirupsen/logrus/hooks/test"
 )
@@ -271,6 +273,60 @@ func TestGinLogrusLoggerHealthProbeStatus(t *testing.T) {
 			}
 			if got := len(hook.AllEntries()) > 0; got != tc.wantLog {
 				t.Errorf("access log present = %v, want %v", got, tc.wantLog)
+			}
+		})
+	}
+}
+
+func TestGinLogrusLoggerReportsStreamFailureAfterCommittedOK(t *testing.T) {
+	cases := []struct {
+		name      string
+		errMsg    *interfaces.ErrorMessage
+		wantLevel log.Level
+		wantTail  string
+	}{
+		{name: "cut stream", errMsg: &interfaces.ErrorMessage{StatusCode: http.StatusRequestTimeout, Error: errors.New("stream closed before response.completed")}, wantLevel: log.WarnLevel, wantTail: " | stream failed 408"},
+		{name: "upstream 5xx in stream", errMsg: &interfaces.ErrorMessage{StatusCode: http.StatusBadGateway, Error: errors.New("bad gateway")}, wantLevel: log.ErrorLevel, wantTail: " | stream failed 502"},
+		{name: "client cancel stays info", errMsg: &interfaces.ErrorMessage{StatusCode: 499, Error: context.Canceled}, wantLevel: log.InfoLevel},
+		{name: "no error stays info", wantLevel: log.InfoLevel},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gin.SetMode(gin.TestMode)
+			hook := logtest.NewGlobal()
+			defer hook.Reset()
+
+			engine := gin.New()
+			engine.Use(GinLogrusLogger())
+			engine.POST("/v1/chat/completions", func(c *gin.Context) {
+				c.Status(http.StatusOK)
+				_, _ = c.Writer.Write([]byte("data: {}\n\n"))
+				if tc.errMsg != nil {
+					c.Set(apiResponseErrorKey, []*interfaces.ErrorMessage{tc.errMsg})
+				}
+			})
+			engine.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil))
+
+			var access *log.Entry
+			for _, entry := range hook.AllEntries() {
+				if strings.Contains(entry.Message, `"/v1/chat/completions"`) {
+					access = entry
+				}
+			}
+			if access == nil {
+				t.Fatal("no access log line")
+			}
+			if access.Level != tc.wantLevel {
+				t.Fatalf("level = %s, want %s: %q", access.Level, tc.wantLevel, access.Message)
+			}
+			if !strings.HasPrefix(access.Message, "200 |") {
+				t.Fatalf("access line must keep the committed status first: %q", access.Message)
+			}
+			if tc.wantTail != "" && !strings.HasSuffix(access.Message, tc.wantTail) {
+				t.Fatalf("access line %q, want suffix %q", access.Message, tc.wantTail)
+			}
+			if tc.wantTail == "" && strings.Contains(access.Message, "stream failed") {
+				t.Fatalf("access line %q must not report a stream failure", access.Message)
 			}
 		})
 	}

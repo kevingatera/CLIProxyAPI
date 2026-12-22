@@ -171,9 +171,9 @@ func (w *ResponseWriterWrapper) closeConnectionIfRequestBodyUnconsumed(statusCod
 
 func (w *ResponseWriterWrapper) shouldBufferResponseBody() bool {
 	status := w.effectiveStatusCode()
-	apiErrors := extractAPIResponseErrors(w.ginContext)
+	apiErrors := logging.APIResponseErrors(w.ginContext)
 	if status < http.StatusBadRequest {
-		if apiErrStatus := actionableAPIResponseErrorStatus(apiErrors); apiErrStatus >= http.StatusBadRequest {
+		if apiErrStatus := logging.ActionableAPIResponseErrorStatus(apiErrors); apiErrStatus >= http.StatusBadRequest {
 			status = apiErrStatus
 		}
 	}
@@ -245,7 +245,7 @@ func (w *ResponseWriterWrapper) WriteHeader(statusCode int) {
 	// If streaming, initialize streaming log writer once and refresh uncommitted status updates.
 	if !w.finalized && w.isStreaming && w.logger != nil && w.logger.IsEnabled() {
 		if w.streamWriter == nil {
-			if !w.panicked && isUnroutedNotFound(w.ginContext, statusCode, extractAPIResponseErrors(w.ginContext)) {
+			if !w.panicked && isUnroutedNotFound(w.ginContext, statusCode, logging.APIResponseErrors(w.ginContext)) {
 				w.isStreaming = false
 			} else {
 				streamWriter, err := w.logger.LogStreamingRequest(
@@ -404,7 +404,7 @@ func (w *ResponseWriterWrapper) Finalize(c *gin.Context) error {
 		}
 	}
 	if finalStatusCode < http.StatusBadRequest {
-		if errStatus := actionableAPIResponseErrorStatus(slicesAPIResponseError); errStatus >= http.StatusBadRequest {
+		if errStatus := logging.ActionableAPIResponseErrorStatus(slicesAPIResponseError); errStatus >= http.StatusBadRequest {
 			finalStatusCode = errStatus
 		}
 	}
@@ -936,34 +936,6 @@ func hasActionableAPIResponseErrors(apiErrors []*interfaces.ErrorMessage) bool {
 		}
 	}
 	return false
-}
-
-func extractAPIResponseErrors(c *gin.Context) []*interfaces.ErrorMessage {
-	if c == nil {
-		return nil
-	}
-	if apiResponseError, exists := c.Get("API_RESPONSE_ERROR"); exists {
-		if apiErrors, ok := apiResponseError.([]*interfaces.ErrorMessage); ok {
-			return apiErrors
-		}
-	}
-	return nil
-}
-
-func actionableAPIResponseErrorStatus(apiErrors []*interfaces.ErrorMessage) int {
-	for i := len(apiErrors) - 1; i >= 0; i-- {
-		errMsg := apiErrors[i]
-		if isClientCancellationErrorMessage(errMsg) {
-			continue
-		}
-		if errMsg.StatusCode >= http.StatusBadRequest && errMsg.StatusCode != clienterror.StatusClientClosedRequest {
-			return errMsg.StatusCode
-		}
-		if status := clienterror.HTTPStatusFromError(errMsg.Error); status >= http.StatusBadRequest && status != clienterror.StatusClientClosedRequest {
-			return status
-		}
-	}
-	return 0
 }
 
 func isContextCanceled(c *gin.Context) bool {

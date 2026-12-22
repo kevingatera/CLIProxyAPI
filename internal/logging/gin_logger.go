@@ -101,13 +101,22 @@ func GinLogrusLogger() gin.HandlerFunc {
 		if errorMessage != "" {
 			logLine = logLine + " | " + errorMessage
 		}
+		// A stream that fails after its 200 was committed still ended in an error. Log the
+		// status the client was given in the stream so these failures can be counted.
+		levelStatus := statusCode
+		if statusCode < http.StatusBadRequest {
+			if streamStatus := ActionableAPIResponseErrorStatus(APIResponseErrors(c)); streamStatus >= http.StatusBadRequest {
+				levelStatus = streamStatus
+				logLine += fmt.Sprintf(" | stream failed %d", streamStatus)
+			}
+		}
 
 		entry := log.WithField("request_id", requestID)
 
 		switch {
-		case statusCode >= http.StatusInternalServerError:
+		case levelStatus >= http.StatusInternalServerError:
 			entry.Error(logLine)
-		case statusCode >= http.StatusBadRequest:
+		case levelStatus >= http.StatusBadRequest:
 			entry.Warn(logLine)
 		default:
 			entry.Info(logLine)
