@@ -25,6 +25,8 @@ const (
 	heldShapeBare = iota
 	heldShapeKeepalive
 	heldShapeCustomTool
+	heldShapeDoneOnlyTool
+	heldShapeUnannouncedText
 )
 
 // withSignalledMockClock installs the mock bootstrap clock and signals once the executor's
@@ -64,6 +66,10 @@ func codexHeldStreamServer(t *testing.T, clock *mockClock, started <-chan struct
 			case heldShapeCustomTool:
 				_, _ = fmt.Fprintf(w, "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"ct_1\",\"type\":\"custom_tool_call\",\"call_id\":\"call_1\",\"name\":\"apply_patch\",\"input\":\"\"}}\n\n")
 				_, _ = fmt.Fprintf(w, "data: {\"type\":\"response.custom_tool_call_input.delta\",\"output_index\":0,\"item_id\":\"ct_1\",\"delta\":\"*** Begin Patch\\n*** Update File: notes.txt\\n\"}\n\n")
+			case heldShapeDoneOnlyTool:
+				_, _ = fmt.Fprintf(w, "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"lookup\",\"arguments\":\"{}\"}}\n\n")
+			case heldShapeUnannouncedText:
+				_, _ = fmt.Fprintf(w, "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"item_id\":\"msg_1\",\"delta\":\"hello\"}\n\n")
 			}
 			if flusher != nil {
 				flusher.Flush()
@@ -298,5 +304,42 @@ func TestCodexShortStreamCloseStillFailsOver(t *testing.T) {
 				t.Fatalf("attempts = %v, want [account-a account-b]", gotAttempts)
 			}
 		})
+	}
+}
+
+// Output that skipped its output_item.added announcement is still output: a cut after a long
+// hold must not be reported as a too-long answer.
+func TestCodexUnannouncedOutputCutAfterLongHoldIsNotTooLong(t *testing.T) {
+	shapes := []struct {
+		name  string
+		shape int
+	}{
+		{"done-only tool call", heldShapeDoneOnlyTool},
+		{"text delta without added", heldShapeUnannouncedText},
+	}
+	for _, sh := range shapes {
+		for _, buffering := range []bool{false, true} {
+			name := sh.name + " unbuffered"
+			suffix := fmt.Sprintf("unannounced-%d-unbuffered", sh.shape)
+			if buffering {
+				name = sh.name + " buffered"
+				suffix = fmt.Sprintf("unannounced-%d-buffered", sh.shape)
+			}
+			t.Run(name, func(t *testing.T) {
+				t0 := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+				clock, started := withSignalledMockClock(t, t0)
+				var mu sync.Mutex
+				var attempts []string
+				server := codexHeldStreamServer(t, clock, started, 11*time.Minute, sh.shape, true, &mu, &attempts)
+				manager, _ := codexHeldStreamManager(t, server, suffix, buffering)
+
+				req, opts := codexHeldStreamRequest(false)
+				result, errStream := manager.ExecuteStream(context.Background(), []string{"codex"}, req, opts)
+				terminalErr, _ := codexHeldStreamTerminalError(result, errStream)
+				if terminalErr != nil && strings.Contains(terminalErr.Error(), codexHeldStreamMessage) {
+					t.Fatalf("error = %q, must not report delivered output as too long", terminalErr.Error())
+				}
+			})
+		}
 	}
 }

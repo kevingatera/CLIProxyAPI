@@ -23,10 +23,11 @@ type CodexStreamProgress struct {
 	// unindexedOpen counts added items that carried no output_index.
 	unindexedOpen int
 	doneItems     int
-	// outputStarted counts response.output_item.added events. Every content delta, of whatever
-	// type, follows one, so it separates "upstream produced nothing" from rates of delta types.
-	outputStarted int
-	lastDoneType  string
+	// outputEvents counts events other than the response lifecycle and keepalives. Unknown
+	// event types count as output, so a new upstream event can only make the held-stream
+	// check more cautious.
+	outputEvents int
+	lastDoneType string
 }
 
 // NewCodexStreamProgress returns an empty tracker.
@@ -45,13 +46,15 @@ func (p *CodexStreamProgress) Observe(data []byte) {
 	}
 	p.events++
 	p.lastEvent = eventType
+	if !isCodexLifecycleEvent(eventType) {
+		p.outputEvents++
+	}
 	switch eventType {
 	case "response.created", "response.in_progress":
 		if envelope := ojson.GetBytesNoCopy(data, "response"); envelope.Exists() && envelope.Type == ojson.JSON {
 			p.envelope = []byte(envelope.Raw)
 		}
 	case "response.output_item.added":
-		p.outputStarted++
 		itemType := ojson.GetBytesNoCopy(data, "item.type").String()
 		if index := ojson.GetBytesNoCopy(data, "output_index"); index.Exists() {
 			p.open[index.Int()] = itemType
@@ -79,16 +82,27 @@ func isClientToolCallItem(itemType string) bool {
 	return false
 }
 
+// isCodexLifecycleEvent reports events that carry no generated output: the response
+// envelope, rate-limit and moderation metadata, and keepalives.
+func isCodexLifecycleEvent(eventType string) bool {
+	switch eventType {
+	case "response.created", "response.in_progress", "response.queued", "codex.rate_limits",
+		"codex.response.metadata", "response.metadata", "keepalive":
+		return true
+	}
+	return false
+}
+
+// NoOutputStarted reports whether upstream sent nothing but lifecycle events and keepalives,
+// so no output of any kind reached the gateway.
+func (p *CodexStreamProgress) NoOutputStarted() bool {
+	return p == nil || p.outputEvents == 0
+}
+
 // ToolTurnComplete reports whether the stream had delivered a finished turn when it was cut:
 // every output item that started also finished, and the last one is a tool call the client
 // runs. Upstream only had response.completed left to send, apart from a possible further
 // parallel tool call, which the model can issue again after it sees this call's result.
-// NoOutputStarted reports whether upstream never announced an output item, so no content of
-// any kind was produced, whatever delta types it might have used.
-func (p *CodexStreamProgress) NoOutputStarted() bool {
-	return p == nil || p.outputStarted == 0
-}
-
 func (p *CodexStreamProgress) ToolTurnComplete() bool {
 	if p == nil {
 		return false
