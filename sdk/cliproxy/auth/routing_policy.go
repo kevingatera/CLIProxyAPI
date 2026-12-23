@@ -307,6 +307,12 @@ func classifyRoutingFailure(ctx context.Context, err error) string {
 			return routingFallbackUnavailable
 		}
 	}
+	// A stream that closed before its first payload reached the client is a
+	// transport cut on this route, so the next route gets its chance. The
+	// error carries no HTTP status, which otherwise reads as "do not fall back".
+	if isEmptyStreamError(err) {
+		return internalconfig.RoutingFallbackTransportError
+	}
 	status := statusCodeFromError(err)
 	switch {
 	case status == http.StatusPaymentRequired:
