@@ -2795,6 +2795,14 @@ func isStreamTruncatedResultError(err *Error) bool {
 	return err != nil && err.Code == streamTruncatedErrorCode
 }
 
+// isEmptyStreamError reports a stream that closed before its first payload
+// reached the client. Nothing was generated, so the cut is a transient
+// transport failure on this route, not a fault of the credential.
+func isEmptyStreamError(err error) bool {
+	var authErr *Error
+	return errors.As(err, &authErr) && authErr != nil && authErr.Code == "empty_stream"
+}
+
 func resultErrorFromError(err error) *Error {
 	if err == nil {
 		return nil
@@ -2854,6 +2862,8 @@ func resultErrorFromError(err error) *Error {
 		if resultErr.Code == "" || resultErr.Code == connectionLifecycleErrorCode {
 			resultErr.Code = connectionLifecycleErrorCode
 		}
+	case isEmptyStreamError(err):
+		resultErr.Code = transientTransportErrorCode
 	case isTransientTransportError(err):
 		if resultErr.Code == "" || resultErr.Code == transientTransportErrorCode {
 			resultErr.Code = transientTransportErrorCode
