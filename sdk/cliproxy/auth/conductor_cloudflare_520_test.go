@@ -618,3 +618,25 @@ func TestManager_MarkResult_ForbiddenOrdinaryAuthError_StillCools(t *testing.T) 
 		t.Fatalf("expected credential to be blocked after ordinary 403")
 	}
 }
+
+func TestIsRequestInvalidError_CloudflareErrorCodeStatusError(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "executor status error 403 with plain body", err: customStatusError{code: http.StatusForbidden, msg: "error code: 1010"}, want: true},
+		{name: "same body on a non-403 status", err: customStatusError{code: http.StatusBadGateway, msg: "error code: 1010"}, want: false},
+		{name: "prefixed message still cools", err: customStatusError{code: http.StatusForbidden, msg: "upstream: error code: 1010"}, want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isCloudflareErrorCodeError(tc.err); got != tc.want {
+				t.Fatalf("isCloudflareErrorCodeError() = %v, want %v", got, tc.want)
+			}
+			if tc.want && !isRequestInvalidError(tc.err) {
+				t.Fatalf("expected Cloudflare error-code 403 to stop credential rotation")
+			}
+		})
+	}
+}
