@@ -23,6 +23,9 @@ type CodexStreamProgress struct {
 	// unindexedOpen counts added items that carried no output_index.
 	unindexedOpen int
 	doneItems     int
+	// outputStarted counts response.output_item.added events. Every content delta, of whatever
+	// type, follows one, so it separates "upstream produced nothing" from rates of delta types.
+	outputStarted int
 	lastDoneType  string
 }
 
@@ -48,6 +51,7 @@ func (p *CodexStreamProgress) Observe(data []byte) {
 			p.envelope = []byte(envelope.Raw)
 		}
 	case "response.output_item.added":
+		p.outputStarted++
 		itemType := ojson.GetBytesNoCopy(data, "item.type").String()
 		if index := ojson.GetBytesNoCopy(data, "output_index"); index.Exists() {
 			p.open[index.Int()] = itemType
@@ -79,6 +83,12 @@ func isClientToolCallItem(itemType string) bool {
 // every output item that started also finished, and the last one is a tool call the client
 // runs. Upstream only had response.completed left to send, apart from a possible further
 // parallel tool call, which the model can issue again after it sees this call's result.
+// NoOutputStarted reports whether upstream never announced an output item, so no content of
+// any kind was produced, whatever delta types it might have used.
+func (p *CodexStreamProgress) NoOutputStarted() bool {
+	return p == nil || p.outputStarted == 0
+}
+
 func (p *CodexStreamProgress) ToolTurnComplete() bool {
 	if p == nil {
 		return false

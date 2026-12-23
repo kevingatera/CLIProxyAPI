@@ -21,6 +21,12 @@ import (
 const codexHeldStreamModel = "gpt-6-held-test"
 const codexHeldStreamMessage = "The answer was too long to finish in one go. Ask for it in smaller parts."
 
+const (
+	heldShapeBare = iota
+	heldShapeKeepalive
+	heldShapeCustomTool
+)
+
 // withSignalledMockClock installs the mock bootstrap clock and signals once the executor's
 // response-start timestamp has been taken, so a test server can advance time from that point.
 func withSignalledMockClock(t *testing.T, start time.Time) (*mockClock, <-chan struct{}) {
@@ -37,9 +43,10 @@ func withSignalledMockClock(t *testing.T, start time.Time) (*mockClock, <-chan s
 	return clock, started
 }
 
-// codexHeldStreamServer stalls account-a (with keepalives when sendKeepalive, otherwise bare
-// headers), advances the mock clock, then closes without payload. Account-b completes normally.
-func codexHeldStreamServer(t *testing.T, clock *mockClock, started <-chan struct{}, advance time.Duration, sendKeepalive bool, mu *sync.Mutex, attempts *[]string) *httptest.Server {
+// codexHeldStreamServer stalls account-a in the given shape, advances the mock clock, then ends
+// the stream. With abort it panics with http.ErrAbortHandler, so the client sees a connection
+// error rather than a clean close. Account-b completes normally.
+func codexHeldStreamServer(t *testing.T, clock *mockClock, started <-chan struct{}, advance time.Duration, shape int, abort bool, mu *sync.Mutex, attempts *[]string) *httptest.Server {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		account := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
@@ -51,8 +58,12 @@ func codexHeldStreamServer(t *testing.T, clock *mockClock, started <-chan struct
 		w.WriteHeader(http.StatusOK)
 		flusher, _ := w.(http.Flusher)
 		if account == "account-a" {
-			if sendKeepalive {
+			switch shape {
+			case heldShapeKeepalive:
 				_, _ = fmt.Fprintf(w, "data: %s\n\n", codexKeepaliveEvent)
+			case heldShapeCustomTool:
+				_, _ = fmt.Fprintf(w, "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"ct_1\",\"type\":\"custom_tool_call\",\"call_id\":\"call_1\",\"name\":\"apply_patch\",\"input\":\"\"}}\n\n")
+				_, _ = fmt.Fprintf(w, "data: {\"type\":\"response.custom_tool_call_input.delta\",\"output_index\":0,\"item_id\":\"ct_1\",\"delta\":\"*** Begin Patch\\n*** Update File: notes.txt\\n\"}\n\n")
 			}
 			if flusher != nil {
 				flusher.Flush()
@@ -64,6 +75,9 @@ func codexHeldStreamServer(t *testing.T, clock *mockClock, started <-chan struct
 				return
 			}
 			clock.advance(advance)
+			if abort {
+				panic(http.ErrAbortHandler)
+			}
 			return
 		}
 		_, _ = fmt.Fprintf(w, "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_b\",\"model\":%q}}\n\n", codexHeldStreamModel)
@@ -108,7 +122,19 @@ func codexHeldStreamManager(t *testing.T, server *httptest.Server, suffix string
 	return manager, authA
 }
 
-func codexHeldStreamRequest() (cliproxyexecutor.Request, cliproxyexecutor.Options) {
+func codexHeldStreamRequest(chat bool) (cliproxyexecutor.Request, cliproxyexecutor.Options) {
+	if chat {
+		req := cliproxyexecutor.Request{
+			Model:   codexHeldStreamModel,
+			Payload: []byte(fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"hello"}],"stream":true}`, codexHeldStreamModel)),
+		}
+		return req, cliproxyexecutor.Options{
+			Stream:          true,
+			SourceFormat:    sdktranslator.FormatOpenAI,
+			ResponseFormat:  sdktranslator.FormatOpenAI,
+			OriginalRequest: req.Payload,
+		}
+	}
 	req := cliproxyexecutor.Request{
 		Model:   codexHeldStreamModel,
 		Payload: []byte(fmt.Sprintf(`{"model":%q,"input":"hello","stream":true}`, codexHeldStreamModel)),
@@ -121,21 +147,36 @@ func codexHeldStreamRequest() (cliproxyexecutor.Request, cliproxyexecutor.Option
 	}
 }
 
-// A stream upstream holds past ten minutes and then cuts without payload must fail the request
-// with the too-long message, without trying account-b and without cooling account-a. The error
-// arrives as the ExecuteStream error before the stream commits, or as a chunk error after
-// keepalive frames already reached the client.
+func codexHeldStreamTerminalError(result *cliproxyexecutor.StreamResult, errStream error) (error, string) {
+	if errStream != nil {
+		return errStream, ""
+	}
+	if result == nil {
+		return nil, ""
+	}
+	body, chunkErr := drainChunks(result)
+	return chunkErr, body
+}
+
+// A stream upstream holds past ten minutes and then cuts without any output item starting must
+// fail the request with the too-long message, without trying account-b and without cooling
+// account-a. The mock aborts the connection, so the executor sees a read error, not a clean
+// close. The error arrives as the ExecuteStream error before the stream commits, or as a chunk
+// error after keepalive frames already reached the client.
 func TestCodexHeldStreamTooLongStopsWithoutRetry(t *testing.T) {
 	cases := []struct {
-		name          string
-		suffix        string
-		buffering     bool
-		sendKeepalive bool
+		name   string
+		suffix string
+		buffer bool
+		shape  int
+		chat   bool
 	}{
-		{"unbuffered bare", "unbuffered-bare", false, false},
-		{"unbuffered keepalive", "unbuffered-keepalive", false, true},
-		{"buffered bare", "buffered-bare", true, false},
-		{"buffered keepalive", "buffered-keepalive", true, true},
+		{"unbuffered bare", "unbuffered-bare", false, heldShapeBare, false},
+		{"unbuffered keepalive", "unbuffered-keepalive", false, heldShapeKeepalive, false},
+		{"buffered bare", "buffered-bare", true, heldShapeBare, false},
+		{"buffered keepalive", "buffered-keepalive", true, heldShapeKeepalive, false},
+		{"chat unbuffered bare", "chat-unbuffered-bare", false, heldShapeBare, true},
+		{"chat buffered keepalive", "chat-buffered-keepalive", true, heldShapeKeepalive, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -143,16 +184,12 @@ func TestCodexHeldStreamTooLongStopsWithoutRetry(t *testing.T) {
 			clock, started := withSignalledMockClock(t, t0)
 			var mu sync.Mutex
 			var attempts []string
-			server := codexHeldStreamServer(t, clock, started, 11*time.Minute, tc.sendKeepalive, &mu, &attempts)
-			manager, authA := codexHeldStreamManager(t, server, tc.suffix, tc.buffering)
+			server := codexHeldStreamServer(t, clock, started, 11*time.Minute, tc.shape, true, &mu, &attempts)
+			manager, authA := codexHeldStreamManager(t, server, tc.suffix, tc.buffer)
 
-			req, opts := codexHeldStreamRequest()
+			req, opts := codexHeldStreamRequest(tc.chat)
 			result, errStream := manager.ExecuteStream(context.Background(), []string{"codex"}, req, opts)
-			terminalErr := errStream
-			body := ""
-			if terminalErr == nil && result != nil {
-				body, terminalErr = drainChunks(result)
-			}
+			terminalErr, body := codexHeldStreamTerminalError(result, errStream)
 			if terminalErr == nil {
 				t.Fatalf("expected held-stream error, stream succeeded with: %s", body)
 			}
@@ -160,8 +197,8 @@ func TestCodexHeldStreamTooLongStopsWithoutRetry(t *testing.T) {
 				t.Fatalf("error = %q, want it to carry %q", terminalErr.Error(), codexHeldStreamMessage)
 			}
 			var statusCoder interface{ StatusCode() int }
-			if !errors.As(terminalErr, &statusCoder) || statusCoder.StatusCode() != http.StatusRequestTimeout {
-				t.Fatalf("error status = %v, want 408", terminalErr)
+			if !errors.As(terminalErr, &statusCoder) || statusCoder.StatusCode() != http.StatusUnprocessableEntity {
+				t.Fatalf("error status = %v, want 422", terminalErr)
 			}
 
 			mu.Lock()
@@ -183,6 +220,47 @@ func TestCodexHeldStreamTooLongStopsWithoutRetry(t *testing.T) {
 	}
 }
 
+// A stream that started a custom tool call and is then cut after a long hold produced output,
+// so it must not be reported as too long: the client keeps the incomplete-stream error.
+func TestCodexCustomToolStreamCutAfterLongHoldIsNotTooLong(t *testing.T) {
+	for _, buffering := range []bool{false, true} {
+		name := "unbuffered"
+		suffix := "custom-unbuffered"
+		if buffering {
+			name = "buffered"
+			suffix = "custom-buffered"
+		}
+		t.Run(name, func(t *testing.T) {
+			t0 := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+			clock, started := withSignalledMockClock(t, t0)
+			var mu sync.Mutex
+			var attempts []string
+			server := codexHeldStreamServer(t, clock, started, 14*time.Minute, heldShapeCustomTool, true, &mu, &attempts)
+			manager, _ := codexHeldStreamManager(t, server, suffix, buffering)
+
+			req, opts := codexHeldStreamRequest(false)
+			result, errStream := manager.ExecuteStream(context.Background(), []string{"codex"}, req, opts)
+			terminalErr, body := codexHeldStreamTerminalError(result, errStream)
+			if terminalErr == nil {
+				t.Fatalf("expected incomplete-stream error, stream succeeded with: %s", body)
+			}
+			if strings.Contains(terminalErr.Error(), codexHeldStreamMessage) {
+				t.Fatalf("error = %q, must not report a started tool call as too long", terminalErr.Error())
+			}
+			if !strings.Contains(terminalErr.Error(), "stream closed before response.completed") {
+				t.Fatalf("error = %q, want the incomplete-stream error", terminalErr.Error())
+			}
+
+			mu.Lock()
+			gotAttempts := append([]string(nil), attempts...)
+			mu.Unlock()
+			if len(gotAttempts) != 1 || gotAttempts[0] != "account-a" {
+				t.Fatalf("attempts = %v, want [account-a] only", gotAttempts)
+			}
+		})
+	}
+}
+
 // A payload-free close well under the threshold keeps today's behaviour: fail over to account-b.
 func TestCodexShortStreamCloseStillFailsOver(t *testing.T) {
 	for _, buffering := range []bool{false, true} {
@@ -197,10 +275,10 @@ func TestCodexShortStreamCloseStillFailsOver(t *testing.T) {
 			clock, started := withSignalledMockClock(t, t0)
 			var mu sync.Mutex
 			var attempts []string
-			server := codexHeldStreamServer(t, clock, started, 5*time.Minute, false, &mu, &attempts)
+			server := codexHeldStreamServer(t, clock, started, 5*time.Minute, heldShapeBare, false, &mu, &attempts)
 			manager, _ := codexHeldStreamManager(t, server, suffix, buffering)
 
-			req, opts := codexHeldStreamRequest()
+			req, opts := codexHeldStreamRequest(false)
 			result, errStream := manager.ExecuteStream(context.Background(), []string{"codex"}, req, opts)
 			if errStream != nil {
 				t.Fatalf("short close must fail over, got error: %v", errStream)

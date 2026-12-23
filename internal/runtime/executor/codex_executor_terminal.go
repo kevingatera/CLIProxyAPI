@@ -46,14 +46,16 @@ type codexHeldStreamTooLongError struct {
 }
 
 func newCodexHeldStreamTooLongError() codexHeldStreamTooLongError {
+	// 422 rather than a timeout status: SDKs retry 408 by default, which would repeat the
+	// long wait two more times instead of surfacing the message.
 	return codexHeldStreamTooLongError{statusErr: statusErr{
-		code: http.StatusRequestTimeout,
+		code: http.StatusUnprocessableEntity,
 		msg:  codexHeldStreamTooLongMessage,
 	}}
 }
 
-// IsRequestScoped keeps the 408 off credential rotation, route fallback and cooldown: every
-// credential would wait out the same held stream for this request.
+// IsRequestScoped keeps the failure off credential rotation, route fallback and cooldown:
+// every credential would wait out the same held stream for this request.
 func (codexHeldStreamTooLongError) IsRequestScoped() bool {
 	return true
 }
