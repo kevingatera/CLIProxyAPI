@@ -498,6 +498,7 @@ func shouldReleaseResponsesWebsocketPinnedAuth(errMsg *interfaces.ErrorMessage) 
 			strings.Contains(msg, "previous_response_not_found"),
 			strings.Contains(msg, "ws_failed"),
 			strings.Contains(msg, "upstream stream closed before first payload"),
+			strings.Contains(msg, "the answer was too long to finish in one go"),
 			strings.Contains(msg, "empty_stream"):
 			return true
 		}

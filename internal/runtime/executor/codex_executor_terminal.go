@@ -32,6 +32,43 @@ func (codexIncompleteStreamError) IsRequestScoped() bool {
 	return true
 }
 
+// codexHeldStreamTooLongMessage tells the user why a long answer failed: upstream held the
+// whole reply until its stream limit cut the connection, so asking again in one piece would
+// burn the same allowance for the same outcome.
+const codexHeldStreamTooLongMessage = "The answer was too long to finish in one go. Ask for it in smaller parts."
+
+// codexHeldStreamTooLongThreshold is how long upstream may hold a stream that has produced
+// no payload before the cut counts as a too-long answer instead of a transient drop.
+const codexHeldStreamTooLongThreshold = 10 * time.Minute
+
+type codexHeldStreamTooLongError struct {
+	statusErr
+}
+
+func newCodexHeldStreamTooLongError() codexHeldStreamTooLongError {
+	// 422 rather than a timeout status: SDKs retry 408 by default, which would repeat the
+	// long wait two more times instead of surfacing the message.
+	return codexHeldStreamTooLongError{statusErr: statusErr{
+		code: http.StatusUnprocessableEntity,
+		msg:  codexHeldStreamTooLongMessage,
+	}}
+}
+
+// IsRequestScoped keeps the failure off credential rotation, route fallback and cooldown:
+// every credential would wait out the same held stream for this request.
+func (codexHeldStreamTooLongError) IsRequestScoped() bool {
+	return true
+}
+
+// codexStreamHeldTooLong reports whether a stream that ended without payload was held past
+// the threshold, measured from when the upstream response started.
+func codexStreamHeldTooLong(started time.Time) bool {
+	if started.IsZero() {
+		return false
+	}
+	return nowCodexBootstrap().Sub(started) >= codexHeldStreamTooLongThreshold
+}
+
 // Outcomes of a Codex stream that ended without a terminal event.
 const (
 	// The attempt fails before anything reached the client. The error stays request-scoped: a

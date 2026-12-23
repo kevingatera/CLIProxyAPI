@@ -6665,6 +6665,7 @@ func TestShouldReleaseResponsesWebsocketPinnedAuth(t *testing.T) {
 		{name: "bad request", err: &interfaces.ErrorMessage{StatusCode: http.StatusBadRequest, Error: fmt.Errorf("invalid request")}, want: false},
 		{name: "previous response missing", err: &interfaces.ErrorMessage{StatusCode: http.StatusBadRequest, Error: fmt.Errorf("previous_response_not_found")}, want: true},
 		{name: "empty stream", err: &interfaces.ErrorMessage{StatusCode: http.StatusInternalServerError, Error: fmt.Errorf("empty_stream: upstream stream closed before first payload")}, want: true},
+		{name: "held stream too long", err: &interfaces.ErrorMessage{StatusCode: http.StatusUnprocessableEntity, Error: fmt.Errorf("The answer was too long to finish in one go. Ask for it in smaller parts.")}, want: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

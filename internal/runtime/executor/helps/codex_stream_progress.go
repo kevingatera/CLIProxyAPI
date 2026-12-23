@@ -23,7 +23,11 @@ type CodexStreamProgress struct {
 	// unindexedOpen counts added items that carried no output_index.
 	unindexedOpen int
 	doneItems     int
-	lastDoneType  string
+	// outputEvents counts events other than the response lifecycle and keepalives. Unknown
+	// event types count as output, so a new upstream event can only make the held-stream
+	// check more cautious.
+	outputEvents int
+	lastDoneType string
 }
 
 // NewCodexStreamProgress returns an empty tracker.
@@ -42,6 +46,9 @@ func (p *CodexStreamProgress) Observe(data []byte) {
 	}
 	p.events++
 	p.lastEvent = eventType
+	if !isCodexLifecycleEvent(eventType) {
+		p.outputEvents++
+	}
 	switch eventType {
 	case "response.created", "response.in_progress":
 		if envelope := ojson.GetBytesNoCopy(data, "response"); envelope.Exists() && envelope.Type == ojson.JSON {
@@ -73,6 +80,23 @@ func isClientToolCallItem(itemType string) bool {
 		return true
 	}
 	return false
+}
+
+// isCodexLifecycleEvent reports events that carry no generated output: the response
+// envelope, rate-limit and moderation metadata, and keepalives.
+func isCodexLifecycleEvent(eventType string) bool {
+	switch eventType {
+	case "response.created", "response.in_progress", "response.queued", "codex.rate_limits",
+		"codex.response.metadata", "response.metadata", "keepalive":
+		return true
+	}
+	return false
+}
+
+// NoOutputStarted reports whether upstream sent nothing but lifecycle events and keepalives,
+// so no output of any kind reached the gateway.
+func (p *CodexStreamProgress) NoOutputStarted() bool {
+	return p == nil || p.outputEvents == 0
 }
 
 // ToolTurnComplete reports whether the stream had delivered a finished turn when it was cut:
