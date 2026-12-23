@@ -169,9 +169,10 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	if buffering {
 		bootstrapTimeout = e.cfg.Codex.StreamBootstrapTimeoutDuration()
 	}
-	// Start the bootstrap clock at response headers, before decoding may read body bytes.
+	// Start the bootstrap clock at response headers, before decoding may read body bytes. The
+	// timestamp also measures how long a payload-free stream was held before it ended.
 	responseReady := func(response *http.Response) {
-		if buffering && response.StatusCode >= 200 && response.StatusCode < 300 {
+		if response.StatusCode >= 200 && response.StatusCode < 300 {
 			bootstrapStart = nowCodexBootstrap()
 		}
 	}
@@ -396,12 +397,27 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 					return nil, ctx.Err()
 				}
 				logCodexStreamCut(ctx, codexStreamCutBeforeOutput, progress, errScan, streamStart)
+				if codexStreamHeldTooLong(bootstrapStart) {
+					heldErr := newCodexHeldStreamTooLongError()
+					helps.RecordAPIResponseError(ctx, e.cfg, heldErr)
+					reporter.PublishFailure(ctx, heldErr)
+					return nil, heldErr
+				}
 				helps.RecordAPIResponseError(ctx, e.cfg, errScan)
 				reporter.PublishFailure(ctx, errScan)
 				return nil, errScan
 			}
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
+			}
+			// Nothing has reached the client yet, so a long hold ends the same way whether the
+			// held frames translated into chunks or not.
+			if codexStreamHeldTooLong(bootstrapStart) {
+				logCodexStreamCut(ctx, codexStreamCutNoPayload, progress, nil, streamStart)
+				heldErr := newCodexHeldStreamTooLongError()
+				helps.RecordAPIResponseError(ctx, e.cfg, heldErr)
+				reporter.PublishFailure(ctx, heldErr)
+				return nil, heldErr
 			}
 			if len(bufferedChunks) == 0 && len(initialChunks) == 0 {
 				logCodexStreamCut(ctx, codexStreamCutNoPayload, progress, nil, streamStart)
@@ -563,6 +579,19 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 				return
 			}
 			helps.RecordAPIResponseError(ctx, e.cfg, errScan)
+		}
+		// A stream held past the threshold without producing content is a too-long answer, even
+		// when keepalive frames translated into chunks the client already saw.
+		if codexStreamHeldTooLong(bootstrapStart) && !sawOutputDelta && len(outputItemsByIndex) == 0 && len(outputItemsFallback) == 0 && !progress.ToolTurnComplete() {
+			logCodexStreamCut(ctx, codexStreamCutNoPayload, progress, errScan, streamStart)
+			heldErr := newCodexHeldStreamTooLongError()
+			helps.RecordAPIResponseError(ctx, e.cfg, heldErr)
+			reporter.PublishFailure(ctx, heldErr)
+			select {
+			case out <- cliproxyexecutor.StreamChunk{Err: heldErr}:
+			case <-ctx.Done():
+			}
+			return
 		}
 		if emittedCount == 0 {
 			logCodexStreamCut(ctx, codexStreamCutNoPayload, progress, errScan, streamStart)
