@@ -533,3 +533,110 @@ func TestIsCloudflareChallengeError(t *testing.T) {
 		t.Fatalf("expected plain origin error not to be recognized as challenge")
 	}
 }
+
+func TestManager_MarkResult_CloudflareErrorCode403_LeavesCredentialSelectable(t *testing.T) {
+	cases := []struct {
+		name    string
+		message string
+		model   string
+	}{
+		{name: "1010 browser signature ban with model", message: "error code: 1010", model: "gpt-5.6-sol"},
+		{name: "1020 access denied without model", message: "error code: 1020", model: ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := NewManager(nil, nil, nil)
+			auth := &Auth{
+				ID:       "auth-test-cloudflare-error-code",
+				Provider: "openai-compatibility",
+				Status:   StatusActive,
+			}
+			m.Register(context.Background(), auth)
+
+			m.MarkResult(context.Background(), Result{
+				AuthID:   auth.ID,
+				Provider: "openai-compatibility",
+				Model:    tc.model,
+				Success:  false,
+				Error: &Error{
+					HTTPStatus: http.StatusForbidden,
+					Message:    tc.message,
+				},
+			})
+
+			updated, ok := m.GetByID(auth.ID)
+			if !ok || updated == nil {
+				t.Fatalf("expected auth to be found")
+			}
+			if updated.Unavailable || !updated.NextRetryAfter.IsZero() || updated.Quota.Exceeded {
+				t.Fatalf("expected credential to stay selectable after %q, got unavailable=%v nextRetryAfter=%v quotaExceeded=%v", tc.message, updated.Unavailable, updated.NextRetryAfter, updated.Quota.Exceeded)
+			}
+			if tc.model != "" {
+				if state := updated.ModelStates[tc.model]; state != nil && (state.Unavailable || !state.NextRetryAfter.IsZero() || state.Quota.Exceeded) {
+					t.Fatalf("expected model state to stay selectable after %q, got unavailable=%v nextRetryAfter=%v quotaExceeded=%v", tc.message, state.Unavailable, state.NextRetryAfter, state.Quota.Exceeded)
+				}
+			}
+			if isAuthBlockedByQuotaOrAuthForModel(updated, tc.model, time.Now()) {
+				t.Fatalf("expected credential to be selectable after %q", tc.message)
+			}
+		})
+	}
+}
+
+func TestManager_MarkResult_ForbiddenOrdinaryAuthError_StillCools(t *testing.T) {
+	m := NewManager(nil, nil, nil)
+	auth := &Auth{
+		ID:       "auth-test-forbidden-ordinary",
+		Provider: "openai-compatibility",
+		Status:   StatusActive,
+	}
+	m.Register(context.Background(), auth)
+
+	m.MarkResult(context.Background(), Result{
+		AuthID:   auth.ID,
+		Provider: "openai-compatibility",
+		Model:    "gpt-5.6-sol",
+		Success:  false,
+		Error: &Error{
+			HTTPStatus: http.StatusForbidden,
+			Message:    `{"error":{"message":"invalid api key","code":"invalid_api_key"}}`,
+		},
+	})
+
+	updated, ok := m.GetByID(auth.ID)
+	if !ok || updated == nil {
+		t.Fatalf("expected auth to be found")
+	}
+	state := updated.ModelStates["gpt-5.6-sol"]
+	if state == nil {
+		t.Fatalf("expected model state to be present")
+	}
+	if !state.Unavailable || state.NextRetryAfter.IsZero() {
+		t.Fatalf("expected ordinary 403 to cool the credential, got unavailable=%v nextRetryAfter=%v", state.Unavailable, state.NextRetryAfter)
+	}
+	if !isAuthBlockedByQuotaOrAuthForModel(updated, "gpt-5.6-sol", time.Now()) {
+		t.Fatalf("expected credential to be blocked after ordinary 403")
+	}
+}
+
+func TestIsRequestInvalidError_CloudflareErrorCodeStatusError(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "executor status error 403 with plain body", err: customStatusError{code: http.StatusForbidden, msg: "error code: 1010"}, want: true},
+		{name: "same body on a non-403 status", err: customStatusError{code: http.StatusBadGateway, msg: "error code: 1010"}, want: false},
+		{name: "prefixed message still cools", err: customStatusError{code: http.StatusForbidden, msg: "upstream: error code: 1010"}, want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isCloudflareErrorCodeError(tc.err); got != tc.want {
+				t.Fatalf("isCloudflareErrorCodeError() = %v, want %v", got, tc.want)
+			}
+			if tc.want && !isRequestInvalidError(tc.err) {
+				t.Fatalf("expected Cloudflare error-code 403 to stop credential rotation")
+			}
+		})
+	}
+}

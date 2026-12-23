@@ -3539,6 +3539,47 @@ func isCloudflareChallengeResultError(err *Error) bool {
 	return isCloudflareChallengeErrorMessage(err.Message)
 }
 
+// isCloudflareErrorCodeMessage reports plain Cloudflare error bodies such as
+// "error code: 1010" (browser-signature ban) or "error code: 1020".
+func isCloudflareErrorCodeMessage(message string) bool {
+	rest, ok := strings.CutPrefix(strings.TrimSpace(strings.ToLower(message)), "error code:")
+	if !ok {
+		return false
+	}
+	rest = strings.TrimSpace(rest)
+	if len(rest) != 4 {
+		return false
+	}
+	for _, digit := range rest {
+		if digit < '0' || digit > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// isCloudflareErrorCodeError reports a 403 Cloudflare error-code ban. Cloudflare
+// decides these from the forwarded client signature (for example User-Agent), so
+// the failure belongs to this request, not the credential: retrying another
+// credential with the same request would hit the same ban.
+func isCloudflareErrorCodeError(err error) bool {
+	if err == nil || isCredentialScopedError(err) || statusCodeFromError(err) != http.StatusForbidden {
+		return false
+	}
+	var authErr *Error
+	if errors.As(err, &authErr) && authErr != nil && authErr.Message != "" {
+		return isCloudflareErrorCodeMessage(authErr.Message)
+	}
+	return isCloudflareErrorCodeMessage(err.Error())
+}
+
+func isCloudflareErrorCodeResultError(err *Error) bool {
+	if err == nil || err.Code == credentialQuotaErrorCode || statusCodeFromResult(err) != http.StatusForbidden {
+		return false
+	}
+	return isCloudflareErrorCodeMessage(err.Message)
+}
+
 func nextCloudflareCooldown(backoffLevel int, disableCooling bool, now time.Time) (time.Time, int) {
 	var next time.Time
 	if !disableCooling {
@@ -3565,7 +3606,7 @@ func isRequestScopedResultError(err *Error) bool {
 	if err == nil {
 		return false
 	}
-	if err.IsRequestScoped() || isRequestScopedNotFoundResultError(err) {
+	if err.IsRequestScoped() || isCloudflareErrorCodeResultError(err) || isRequestScopedNotFoundResultError(err) {
 		return true
 	}
 	return isRequestInvalidError(err)
@@ -3868,6 +3909,11 @@ func isRequestInvalidError(err error) bool {
 		return true
 	}
 	if isRequestScopedError(err) {
+		return true
+	}
+	if isCloudflareErrorCodeError(err) {
+		// A plain Cloudflare error-code 403 bans this request's signature, so
+		// fail the request instead of rotating to or cooling a credential.
 		return true
 	}
 	if isCloudflareChallengeError(err) {
