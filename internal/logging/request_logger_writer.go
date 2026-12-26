@@ -18,6 +18,7 @@ import (
 )
 
 var requestLogID atomic.Uint64
+var requestBodySlots = make(chan struct{}, 16)
 
 // LogRequest logs a complete non-streaming request/response cycle to a file.
 //
@@ -115,18 +116,6 @@ func (l *FileRequestLogger) logRequestWithSources(url, method string, requestHea
 		filename = l.generateErrorFilename(url, requestID)
 	}
 
-	requestBodyPath, errTemp := l.writeRequestBodyTempFile(body)
-	if errTemp != nil {
-		log.WithError(errTemp).Warn("failed to create request body temp file, falling back to direct write")
-	}
-	if requestBodyPath != "" {
-		defer func() {
-			if errRemove := os.Remove(requestBodyPath); errRemove != nil {
-				log.WithError(errRemove).Warn("failed to remove request body temp file")
-			}
-		}()
-	}
-
 	responseToWrite, decompressErr := l.decompressResponse(responseHeaders, response)
 	if decompressErr != nil {
 		// If decompression fails, continue with original response and annotate the log output.
@@ -144,7 +133,7 @@ func (l *FileRequestLogger) logRequestWithSources(url, method string, requestHea
 		method,
 		requestHeaders,
 		body,
-		requestBodyPath,
+		"",
 		websocketTimeline,
 		websocketTimelineSource,
 		apiRequest,
@@ -221,17 +210,32 @@ func (l *FileRequestLogger) LogStreamingRequest(url, method string, headers map[
 		requestHeaders[key] = headerValues
 	}
 
-	requestBodyPath, errTemp := l.writeRequestBodyTempFile(body)
-	if errTemp != nil {
-		return nil, fmt.Errorf("failed to create request body temp file: %w", errTemp)
-	}
-
 	responseBodyFile, errCreate := os.CreateTemp(l.logsDir, "response-body-*.tmp")
 	if errCreate != nil {
-		_ = os.Remove(requestBodyPath)
 		return nil, fmt.Errorf("failed to create response body temp file: %w", errCreate)
 	}
 	responseBodyPath := responseBodyFile.Name()
+
+	// Streams outlive the caller's buffer. Keep at most 32 MiB across all
+	// streams and spool larger bodies or overflow as before.
+	var requestBody []byte
+	var requestBodyPath string
+	if len(body) > 0 && len(body) <= 2<<20 {
+		select {
+		case requestBodySlots <- struct{}{}:
+			requestBody = bytes.Clone(body)
+		default:
+		}
+	}
+	if len(body) > 0 && requestBody == nil {
+		var errTemp error
+		requestBodyPath, errTemp = l.writeRequestBodyTempFile(body)
+		if errTemp != nil {
+			_ = responseBodyFile.Close()
+			_ = os.Remove(responseBodyPath)
+			return nil, fmt.Errorf("failed to create request body temp file: %w", errTemp)
+		}
+	}
 
 	// Create streaming writer
 	writer := &FileStreamingLogWriter{
@@ -242,6 +246,7 @@ func (l *FileRequestLogger) LogStreamingRequest(url, method string, headers map[
 		method:           method,
 		timestamp:        time.Now(),
 		requestHeaders:   requestHeaders,
+		requestBody:      requestBody,
 		requestBodyPath:  requestBodyPath,
 		responseBodyPath: responseBodyPath,
 		responseBodyFile: responseBodyFile,

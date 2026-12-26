@@ -37,7 +37,8 @@ type FileStreamingLogWriter struct {
 	// requestHeaders stores the request headers.
 	requestHeaders map[string][]string
 
-	// requestBodyPath is a temporary file path holding the request body.
+	// The request body is held either in a reserved slot or on disk.
+	requestBody     []byte
 	requestBodyPath string
 
 	// responseBodyPath is a temporary file path holding the streaming response body.
@@ -312,7 +313,7 @@ func (w *FileStreamingLogWriter) asyncWriter() {
 }
 
 func (w *FileStreamingLogWriter) writeFinalLog(logFile *os.File) error {
-	if errWrite := writeRequestInfoWithBody(logFile, w.url, w.method, w.requestHeaders, nil, w.requestBodyPath, w.timestamp, "http", inferUpstreamTransport(w.apiRequest, w.apiRequestSource, w.apiResponse, w.apiResponseSource, w.apiWebsocketTimeline, nil, nil), true); errWrite != nil {
+	if errWrite := writeRequestInfoWithBody(logFile, w.url, w.method, w.requestHeaders, w.requestBody, w.requestBodyPath, w.timestamp, "http", inferUpstreamTransport(w.apiRequest, w.apiRequestSource, w.apiResponse, w.apiResponseSource, w.apiWebsocketTimeline, nil, nil), true); errWrite != nil {
 		return errWrite
 	}
 	if errWrite := writeAPISection(logFile, "=== API WEBSOCKET TIMELINE ===\n", "=== API WEBSOCKET TIMELINE", w.apiWebsocketTimeline, time.Time{}); errWrite != nil {
@@ -342,6 +343,10 @@ func (w *FileStreamingLogWriter) writeFinalLog(logFile *os.File) error {
 }
 
 func (w *FileStreamingLogWriter) cleanupTempFiles() {
+	if w.requestBody != nil {
+		w.requestBody = nil
+		<-requestBodySlots
+	}
 	if w.requestBodyPath != "" {
 		if errRemove := os.Remove(w.requestBodyPath); errRemove != nil {
 			log.WithError(errRemove).Warn("failed to remove request body temp file")
