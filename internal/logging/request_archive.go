@@ -387,7 +387,7 @@ func (a *RequestArchive) LogStreamingRequest(url, method string, headers map[str
 		stream.metadataOnly = true
 		stream.limitMarker = archiveMetadataOnlyMarker
 	}
-	// The file writer persists the body as soon as it is constructed, so the body is
+	// The file writer captures the body as soon as it is constructed, so the body is
 	// admitted under the same rules as later sections before that call.
 	admittedBody := stream.admitRequestBody(body)
 	w, err := a.file.LogStreamingRequest(string(r.Bytes([]byte(url))), method, r.Headers(headers), admittedBody, string(r.Bytes([]byte(id))))
