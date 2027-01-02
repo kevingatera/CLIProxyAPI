@@ -146,6 +146,24 @@ func claudeUsageAvailable(body []byte) bool {
 		switch name {
 		case "extra_usage", "spend", "member_dashboard_available", "seven_day_breakdown":
 			return true
+		case "meter":
+			// These percentages control the usage display, not the account limit.
+			if v.Raw == "null" {
+				return true
+			}
+			fields := v.Map()
+			if len(fields) != 3 {
+				available = false
+				return false
+			}
+			for _, key := range []string{"show_from", "warning", "critical"} {
+				value := fields[key]
+				if value.Type != ojson.Number || value.Float() < 0 || value.Float() > 100 {
+					available = false
+					return false
+				}
+			}
+			return true
 		case "weekly_scoped_shares":
 			if v.IsArray() && len(v.Array()) > 0 && !root.Get("limits").IsArray() {
 				available = false

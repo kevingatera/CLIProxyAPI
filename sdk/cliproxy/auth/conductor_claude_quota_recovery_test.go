@@ -227,6 +227,9 @@ func TestClaudeUsageAvailable(t *testing.T) {
 		body string
 		want bool
 	}{
+		{name: "refill with display thresholds", body: `{"five_hour":null,"seven_day":{"utilization":0},"limits":[{"percent":0},{"percent":0}],"meter":{"show_from":70,"warning":75,"critical":90}}`, want: true},
+		{name: "exhausted with display thresholds", body: `{"five_hour":null,"seven_day":{"utilization":100},"meter":{"show_from":70,"warning":75,"critical":90}}`, want: false},
+		{name: "unexpected meter restriction", body: `{"five_hour":null,"seven_day":{"utilization":0},"meter":{"show_from":70,"warning":75,"critical":90,"utilization":100}}`, want: false},
 		{name: "capacity in windows and limits", body: `{"five_hour":{"utilization":10.5,"resets_at":"2026-12-10T22:00:00Z"},"seven_day":{"utilization":20},"limits":[{"kind":"weekly_scoped","percent":50}]}`, want: true},
 		{name: "five hour at limit", body: `{"five_hour":{"utilization":100},"seven_day":{"utilization":20}}`, want: false},
 		{name: "seven day at limit", body: `{"five_hour":{"utilization":0},"seven_day":{"utilization":100}}`, want: false},
